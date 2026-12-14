@@ -1,3 +1,3 @@
-# Friday_Assistant_Prototype
+# Caspian_Assistant_Prototype
 
 Just a voice assistant prototype, changes will be made here in future...
