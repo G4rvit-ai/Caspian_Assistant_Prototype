@@ -1,0 +1,19 @@
+# Virtual environment
+venv/
+
+# Environment variables (contains API keys)
+.env
+models/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/

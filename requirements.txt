@@ -1,0 +1,5 @@
+SpeechRecognition==3.13.0
+PyAudio==0.2.14
+google-generativeai==0.8.2
+python-dotenv==1.0.1
+psutil==6.1.0
