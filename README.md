@@ -132,6 +132,3 @@ Piper runs locally and plays generated audio with macOS `afplay`. The Piper runt
 - Microphone access enabled for your terminal/Python app in macOS Privacy & Security settings
 - The optional `brightness` command-line utility for display-brightness control
 
-## License
-
-MIT
