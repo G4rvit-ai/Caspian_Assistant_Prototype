@@ -10,19 +10,23 @@ Usage:
 import sys
 import datetime
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 from dotenv import load_dotenv
 
 # Load configuration before importing modules that read environment variables.
 load_dotenv()
+
+if TYPE_CHECKING:
+    from core.brain import CaspianBrain
 
 from core.audio_io import (
     VoiceInputError,
     list_microphones,
     listen,
     speak,
+    test_microphone,
     wait_for_wake_word,
 )
-from core.brain import CaspianBrain
 from core.actions import run_system_action
 
 
@@ -45,7 +49,7 @@ class AssistantSession:
 
 
 def handle_input(
-    brain: CaspianBrain,
+    brain: "CaspianBrain",
     user_input: str,
     session: AssistantSession | None = None,
 ) -> bool:
@@ -62,7 +66,7 @@ def handle_input(
             action_name, action_args = session.pending_confirmation
             session.pending_confirmation = None
             action_result = run_system_action(action_name, action_args)
-            speak(brain.report_action_result(action_name, action_result))
+            speak(action_result)
             return True
         if confirmation in {"no", "no thanks", "cancel", "don't"}:
             session.pending_confirmation = None
@@ -97,16 +101,14 @@ def handle_input(
         # Execute the action
         action_result = run_system_action(action_name, action_args)
 
-        # Feed result back to the brain so it can generate a natural response
-        response = brain.report_action_result(action_name, action_result)
-        speak(response)
+        speak(action_result)
     else:
         speak(intention.get("response", "I'm not sure what to say."))
 
     return True
 
 
-def run_voice_mode(brain: CaspianBrain):
+def run_voice_mode(brain: "CaspianBrain"):
     """Main loop for voice-controlled mode with wake word detection."""
     session = AssistantSession()
     greeting = _time_greeting()
@@ -139,7 +141,7 @@ def run_voice_mode(brain: CaspianBrain):
             break
 
 
-def run_text_mode(brain: CaspianBrain):
+def run_text_mode(brain: "CaspianBrain"):
     """Main loop for text-based mode (useful for testing without a mic)."""
     session = AssistantSession()
     greeting = _time_greeting()
@@ -160,8 +162,17 @@ def run_text_mode(brain: CaspianBrain):
 
 def main():
     if "--list-mics" in sys.argv:
-        for index, name in enumerate(list_microphones()):
+        for index, name in list_microphones():
             print(f"{index}: {name}")
+        return
+
+    if "--test-mic" in sys.argv:
+        try:
+            result = test_microphone()
+        except VoiceInputError as error:
+            print(f"\033[91mMicrophone test failed: {error}\033[0m")
+            raise SystemExit(1) from error
+        print(f"Microphone test result: {result}")
         return
 
     print(
@@ -173,6 +184,8 @@ def main():
         "╚══════════════════════════════════════════╝"
         "\033[0m\n"
     )
+
+    from core.brain import CaspianBrain
 
     brain = CaspianBrain()
 

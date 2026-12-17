@@ -1,141 +1,6 @@
+import importlib
 import os
-import json
 import re
-import google.generativeai as genai
-
-# ---------------------------------------------------------------------------
-# Tool declarations for Gemini function calling
-# ---------------------------------------------------------------------------
-# These tell Gemini what system actions Caspian can perform. When the model
-# decides to use one, it returns a structured function_call rather than raw
-# JSON text — much more reliable than the old prompt-hack approach.
-
-CASPIAN_TOOLS = [
-    genai.protos.Tool(
-        function_declarations=[
-            genai.protos.FunctionDeclaration(
-                name="open_app",
-                description="Opens a macOS application by name.",
-                parameters=genai.protos.Schema(
-                    type=genai.protos.Type.OBJECT,
-                    properties={
-                        "app_name": genai.protos.Schema(
-                            type=genai.protos.Type.STRING,
-                            description="The name of the application to open (e.g. Safari, Spotify, Terminal).",
-                        )
-                    },
-                    required=["app_name"],
-                ),
-            ),
-            genai.protos.FunctionDeclaration(
-                name="get_time",
-                description="Returns the current local time.",
-                parameters=genai.protos.Schema(
-                    type=genai.protos.Type.OBJECT,
-                    properties={},
-                ),
-            ),
-            genai.protos.FunctionDeclaration(
-                name="get_date",
-                description="Returns today's date.",
-                parameters=genai.protos.Schema(
-                    type=genai.protos.Type.OBJECT,
-                    properties={},
-                ),
-            ),
-            genai.protos.FunctionDeclaration(
-                name="set_volume",
-                description="Sets the macOS system volume to a given percentage.",
-                parameters=genai.protos.Schema(
-                    type=genai.protos.Type.OBJECT,
-                    properties={
-                        "level": genai.protos.Schema(
-                            type=genai.protos.Type.INTEGER,
-                            description="Volume level from 0 to 100.",
-                        )
-                    },
-                    required=["level"],
-                ),
-            ),
-            genai.protos.FunctionDeclaration(
-                name="get_battery",
-                description="Returns the current battery percentage and charging status.",
-                parameters=genai.protos.Schema(
-                    type=genai.protos.Type.OBJECT,
-                    properties={},
-                ),
-            ),
-            genai.protos.FunctionDeclaration(
-                name="take_screenshot",
-                description="Takes a screenshot and saves it to the Desktop.",
-                parameters=genai.protos.Schema(
-                    type=genai.protos.Type.OBJECT,
-                    properties={},
-                ),
-            ),
-            genai.protos.FunctionDeclaration(
-                name="search_web",
-                description="Searches the web for a given query by opening Google in the default browser.",
-                parameters=genai.protos.Schema(
-                    type=genai.protos.Type.OBJECT,
-                    properties={
-                        "query": genai.protos.Schema(
-                            type=genai.protos.Type.STRING,
-                            description="The search query.",
-                        )
-                    },
-                    required=["query"],
-                ),
-            ),
-            genai.protos.FunctionDeclaration(
-                name="set_brightness",
-                description="Sets the display brightness to a given percentage.",
-                parameters=genai.protos.Schema(
-                    type=genai.protos.Type.OBJECT,
-                    properties={
-                        "level": genai.protos.Schema(
-                            type=genai.protos.Type.INTEGER,
-                            description="Brightness level from 0 to 100.",
-                        )
-                    },
-                    required=["level"],
-                ),
-            ),
-            genai.protos.FunctionDeclaration(
-                name="lock_screen",
-                description="Locks the Mac screen immediately.",
-                parameters=genai.protos.Schema(
-                    type=genai.protos.Type.OBJECT,
-                    properties={},
-                ),
-            ),
-            genai.protos.FunctionDeclaration(
-                name="empty_trash",
-                description="Empties the macOS Trash.",
-                parameters=genai.protos.Schema(
-                    type=genai.protos.Type.OBJECT,
-                    properties={},
-                ),
-            ),
-            genai.protos.FunctionDeclaration(
-                name="toggle_dark_mode",
-                description="Toggles between light mode and dark mode on macOS.",
-                parameters=genai.protos.Schema(
-                    type=genai.protos.Type.OBJECT,
-                    properties={},
-                ),
-            ),
-            genai.protos.FunctionDeclaration(
-                name="get_system_stats",
-                description="Returns CPU usage, memory usage, and disk usage statistics.",
-                parameters=genai.protos.Schema(
-                    type=genai.protos.Type.OBJECT,
-                    properties={},
-                ),
-            ),
-        ]
-    )
-]
 
 # ---------------------------------------------------------------------------
 # System prompt — Caspian's personality
@@ -228,24 +93,49 @@ class CaspianBrain:
     """Manages the Gemini model, chat session, and conversation history."""
 
     def __init__(self):
-        api_key = os.getenv("GEMINI_API_KEY")
-        if not api_key:
+        self.api_key = os.getenv("GEMINI_API_KEY")
+        self.model = None
+        self.chat = None
+        self.genai = None
+        self._gemini_initialization_attempted = False
+
+        if not self.api_key:
             print(
                 "\033[93mGEMINI_API_KEY not found. "
                 "Common system commands are still available locally.\033[0m"
             )
-            self.model = None
-            self.chat = None
-            return
+        else:
+            print("Gemini is configured and will load when needed.")
 
-        genai.configure(api_key=api_key)
-        self.model = genai.GenerativeModel(
-            "gemini-2.0-flash",
-            system_instruction=SYSTEM_PROMPT,
-            tools=CASPIAN_TOOLS,
-        )
-        self.chat = self.model.start_chat(enable_automatic_function_calling=False)
+    def _initialize_gemini(self) -> bool:
+        if self.model is not None and self.chat is not None:
+            return True
+        if not self.api_key or self._gemini_initialization_attempted:
+            return False
+
+        self._gemini_initialization_attempted = True
+        try:
+            genai = importlib.import_module("google.generativeai")
+            tools = importlib.import_module("core.gemini_tools").CASPIAN_TOOLS
+            genai.configure(api_key=self.api_key)
+            model = genai.GenerativeModel(
+                "gemini-2.0-flash",
+                system_instruction=SYSTEM_PROMPT,
+                tools=tools,
+            )
+            chat = model.start_chat(enable_automatic_function_calling=False)
+        except Exception as error:
+            print(
+                f"\033[93mGemini could not initialize: {error}. "
+                "Common system commands remain available locally.\033[0m"
+            )
+            return False
+
+        self.genai = genai
+        self.model = model
+        self.chat = chat
         print("\033[92m✓ Brain online (Gemini 2.0 Flash)\033[0m")
+        return True
 
     @property
     def is_online(self) -> bool:
@@ -261,10 +151,11 @@ class CaspianBrain:
             action_name – function name (if type == "action")
             action_args – dict of args  (if type == "action")
         """
-        if not self.is_online:
-            local_intention = _local_intention(user_input)
-            if local_intention is not None:
-                return local_intention
+        local_intention = _local_intention(user_input)
+        if local_intention is not None:
+            return local_intention
+
+        if not self._initialize_gemini():
             return {
                 "type": "chat",
                 "response": "Gemini is unavailable, so I can only handle common system commands. "
@@ -318,7 +209,8 @@ class CaspianBrain:
         Feed the result of a function call back to the model so it can
         generate a natural-language confirmation to speak aloud.
         """
-        if not self.is_online:
+        genai = self.genai
+        if not self.is_online or genai is None:
             return result
 
         try:

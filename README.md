@@ -76,6 +76,11 @@ GEMINI_API_KEY=your_actual_api_key_here
 ./venv/bin/python main.py --list-mics
 ```
 
+**Test the selected microphone** (records a short phrase in memory, sends it to Google for transcription, and does not save the audio):
+```bash
+./venv/bin/python main.py --test-mic
+```
+
 ## Project Structure
 
 ```
@@ -98,11 +103,22 @@ Caspian_Assistant_Prototype/
 |---------------------|-------------|---------|
 | `GEMINI_API_KEY` | Your Google Gemini API key | *required* |
 | `CASPIAN_TTS_ENGINE` | Speech output engine: `macos` or `piper` | `macos` |
-| `CASPIAN_VOICE` | macOS voice for TTS (run `say -v '?'` to list) | `Samantha` |
+| `CASPIAN_ACCENT` | macOS voice accent: `american`, `british`, or `australian` (`aussie` is also accepted) | `american` (`Samantha`) |
+| `CASPIAN_VOICE` | Optional custom macOS voice; used only when `CASPIAN_ACCENT` is blank. Run `say -v '?'` to list installed voices. | `Samantha` |
 | `CASPIAN_PIPER_MODEL` | Path to a Piper `.onnx` model (and its `.onnx.json` config) | *unset* |
-| `CASPIAN_MIC_DEVICE` | Microphone name or index from `--list-mics`; blank uses macOS default | *system default* |
+| `CASPIAN_MIC_DEVICE` | Input-capable microphone name or index from `--list-mics`; blank uses macOS default | *system default* |
+| `CASPIAN_MIC_CALIBRATION_SECONDS` | Ambient-noise calibration time before listening (0–5 seconds) | `1.0` |
+| `CASPIAN_MIC_ENERGY_THRESHOLD` | Optional fixed sensitivity threshold; blank enables automatic adjustment | *automatic* |
+| `CASPIAN_STT_LANGUAGE` | Google speech-recognition language/locale (for example `en-IN`, `en-US`, `en-GB`) | `en-IN` |
+| `CASPIAN_STT_TIMEOUT_SECONDS` | Maximum wait for each Google speech-recognition request (1–120 seconds) | `15` |
+
+The mic test prints the input device, recording stage, captured duration, signal level, transcription stage, and transcript so you can tell where it is waiting. Audio capture is limited to 10 seconds waiting for speech and 8 seconds of speech; Google transcription has a 15-second timeout by default. It asks you to say a full sentence, not only "Caspian." The default transcription locale is Indian English (`en-IN`); set `CASPIAN_STT_LANGUAGE` in `.env` to `en-US` or `en-GB` if that better matches your speech. If Caspian misses speech, choose a headset input listed by `--list-mics`, run `--test-mic`, and check the input level in **System Settings → Sound → Input**. Devices without input channels are omitted from the list.
+
+Put `CASPIAN_MIC_DEVICE` in the project's `.env` file using an actual device name or index, for example `CASPIAN_MIC_DEVICE="3"`. Do not type the example placeholder as a standalone terminal command. Ambient noise is calibrated before each listening turn, and a failed transcription is retried once. To let Caspian pick up quieter speech, try `CASPIAN_MIC_ENERGY_THRESHOLD="150"`; lower values are more sensitive but may also pick up background noise. Usually leave this blank for automatic adjustment.
 
 If voice mode cannot open the input, allow microphone access for the app launching Python (for example, VS Code or Terminal) in **System Settings → Privacy & Security → Microphone**. If the default input is not the mic you want, set `CASPIAN_MIC_DEVICE` to an exact device name or index from `--list-mics`.
+
+Common system commands are matched locally before Gemini, so they still work if Gemini is unavailable. Gemini loads only when Caspian needs a general conversation or an unsupported command.
 
 In VS Code, select the project interpreter at `venv/bin/python` (`Cmd+Shift+P` → **Python: Select Interpreter**). Avoid installing this project's requirements into Anaconda's `base` environment; use the explicit `./venv/bin/python -m pip ...` commands above.
 
@@ -122,6 +138,8 @@ CASPIAN_PIPER_MODEL="models/your-voice.onnx"
 ```
 
 Piper runs locally and plays generated audio with macOS `afplay`. The Piper runtime is GPL-3.0-or-later; review its terms before redistributing an application that bundles it. Voice-model licenses are separate.
+
+The macOS accent setting selects Samantha (American), Daniel (British), or Karen (Australian). It overrides `CASPIAN_VOICE` when set. With Piper, the accent comes from the Piper model itself; choose a model with the accent you want.
 
 ## Requirements
 

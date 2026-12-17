@@ -6,8 +6,15 @@ from unittest.mock import MagicMock, patch
 
 from core.actions import run_system_action, set_volume
 import core.audio_io as audio_io
-from core.audio_io import _command_after_wake_word, _microphone, wait_for_wake_word
-from core.brain import CaspianBrain, _local_intention
+from core.audio_io import (
+    _audio_signal_rms,
+    _command_after_wake_word,
+    _microphone,
+    _new_recognizer,
+    listen,
+    wait_for_wake_word,
+)
+from core.brain import CaspianBrain, SYSTEM_PROMPT, _local_intention
 from main import AssistantSession, handle_input
 
 
@@ -43,10 +50,14 @@ class MainTests(unittest.TestCase):
         brain = CaspianBrain.__new__(CaspianBrain)
         brain.model = None
         brain.chat = None
+        brain.report_action_result = MagicMock(
+            side_effect=AssertionError("Action result should not be rewritten")
+        )
 
         self.assertTrue(handle_input(brain, "What time is it?"))
         run_action.assert_called_once_with("get_time", {})
         speak.assert_called_with("The current time is 9:00 AM.")
+        brain.report_action_result.assert_not_called()
 
     @patch("main.run_system_action")
     @patch("main.speak")
@@ -73,6 +84,9 @@ class MainTests(unittest.TestCase):
             "action_name": "empty_trash",
             "action_args": {},
         })
+        brain.report_action_result = MagicMock(
+            side_effect=AssertionError("Action result should not be rewritten")
+        )
         session = AssistantSession()
 
         handle_input(brain, "empty the trash", session)
@@ -80,6 +94,7 @@ class MainTests(unittest.TestCase):
 
         run_action.assert_called_once_with("empty_trash", {})
         speak.assert_called_with("Trash has been emptied.")
+        brain.report_action_result.assert_not_called()
 
     @patch("main.run_system_action")
     @patch("main.speak")
@@ -111,6 +126,38 @@ class ActionTests(unittest.TestCase):
 
 
 class SpeechOutputTests(unittest.TestCase):
+    @patch("core.audio_io.subprocess.run")
+    def test_macos_speech_uses_selected_accent_voice(self, run):
+        for accent, voice in (
+            ("american", "Samantha"),
+            ("british", "Daniel"),
+            ("australian", "Karen"),
+            ("aussie", "Karen"),
+        ):
+            with self.subTest(accent=accent):
+                with (
+                    patch.object(audio_io, "TTS_ENGINE", "macos"),
+                    patch.object(audio_io, "ACCENT", accent),
+                ):
+                    audio_io.speak("Hello, Caspian.")
+
+                run.assert_called_with(
+                    ["say", "-v", voice, "Hello, Caspian."],
+                    check=True,
+                )
+
+    def test_custom_macos_voice_is_used_when_no_accent_is_selected(self):
+        with (
+            patch.object(audio_io, "ACCENT", ""),
+            patch.object(audio_io, "VOICE", "Alex"),
+        ):
+            self.assertEqual(audio_io._macos_voice(), "Alex")
+
+    def test_unknown_accent_is_reported(self):
+        with patch.object(audio_io, "ACCENT", "unknown"):
+            with self.assertRaisesRegex(ValueError, "Unknown CASPIAN_ACCENT"):
+                audio_io._macos_voice()
+
     @patch("core.audio_io.subprocess.run")
     @patch("core.audio_io.wave.open")
     @patch("core.audio_io._load_piper_voice")
@@ -151,7 +198,10 @@ class SpeechOutputTests(unittest.TestCase):
 
 class MicrophoneSelectionTests(unittest.TestCase):
     @patch("core.audio_io.sr.Microphone")
-    @patch("core.audio_io.list_microphones", return_value=["Virtual Input", "Built-in Mic"])
+    @patch(
+        "core.audio_io.list_microphones",
+        return_value=[(0, "Virtual Input"), (1, "Built-in Mic")],
+    )
     def test_selects_configured_device_by_name(self, list_devices, microphone):
         with patch.object(audio_io, "MICROPHONE_DEVICE", "built-in mic"):
             _microphone()
@@ -160,10 +210,19 @@ class MicrophoneSelectionTests(unittest.TestCase):
         microphone.assert_called_once_with(device_index=1)
 
     @patch("core.audio_io.sr.Microphone")
-    @patch("core.audio_io.list_microphones", return_value=["Built-in Mic"])
+    @patch("core.audio_io.list_microphones", return_value=[(0, "Built-in Mic")])
     def test_rejects_unknown_microphone_name(self, list_devices, microphone):
         with patch.object(audio_io, "MICROPHONE_DEVICE", "Missing Mic"):
             with self.assertRaisesRegex(audio_io.VoiceInputError, "was not found"):
+                _microphone()
+
+        microphone.assert_not_called()
+
+    @patch("core.audio_io.sr.Microphone")
+    @patch("core.audio_io.list_microphones", return_value=[(0, "Built-in Mic")])
+    def test_rejects_output_only_device_index(self, list_devices, microphone):
+        with patch.object(audio_io, "MICROPHONE_DEVICE", "1"):
+            with self.assertRaisesRegex(audio_io.VoiceInputError, "not an input device"):
                 _microphone()
 
         microphone.assert_not_called()
@@ -178,7 +237,167 @@ class MicrophoneSelectionTests(unittest.TestCase):
         microphone.assert_called_once()
 
 
+class MicrophoneSensitivityTests(unittest.TestCase):
+    @patch("core.audio_io.sr.Recognizer")
+    def test_default_recognizer_uses_dynamic_sensitivity(self, recognizer_class):
+        recognizer = _new_recognizer()
+
+        self.assertEqual(recognizer.operation_timeout, 15)
+        self.assertTrue(recognizer.dynamic_energy_threshold)
+        self.assertEqual(recognizer.pause_threshold, 1.0)
+        self.assertEqual(recognizer.phrase_threshold, 0.25)
+
+    @patch("core.audio_io.sr.Recognizer")
+    def test_recognition_timeout_can_be_configured(self, recognizer_class):
+        with patch.object(audio_io, "SPEECH_RECOGNITION_TIMEOUT_SECONDS", "30"):
+            recognizer = _new_recognizer()
+
+        self.assertEqual(recognizer.operation_timeout, 30)
+
+    @patch("core.audio_io.sr.Recognizer")
+    def test_invalid_recognition_timeout_is_rejected(self, recognizer_class):
+        with patch.object(audio_io, "SPEECH_RECOGNITION_TIMEOUT_SECONDS", "0"):
+            with self.assertRaisesRegex(audio_io.VoiceInputError, "between 1 and 120"):
+                _new_recognizer()
+
+    @patch("core.audio_io.sr.Recognizer")
+    def test_fixed_energy_threshold_disables_dynamic_adjustment(self, recognizer_class):
+        with patch.object(audio_io, "MICROPHONE_ENERGY_THRESHOLD", "150"):
+            recognizer = _new_recognizer()
+
+        self.assertEqual(recognizer.energy_threshold, 150)
+        self.assertFalse(recognizer.dynamic_energy_threshold)
+
+    @patch("core.audio_io.sr.Recognizer")
+    def test_invalid_energy_threshold_is_reported(self, recognizer_class):
+        with patch.object(audio_io, "MICROPHONE_ENERGY_THRESHOLD", "quiet"):
+            with self.assertRaisesRegex(audio_io.VoiceInputError, "positive number"):
+                _new_recognizer()
+
+    @patch("core.audio_io._calibrate_microphone")
+    @patch("core.audio_io._microphone")
+    @patch("core.audio_io._new_recognizer")
+    def test_retries_once_when_first_transcription_is_unclear(
+        self, new_recognizer, microphone, calibrate
+    ):
+        recognizer = new_recognizer.return_value
+        recognizer.listen.side_effect = [object(), object()]
+        recognizer.recognize_google.side_effect = [
+            audio_io.sr.UnknownValueError(),
+            "turn on the lights",
+        ]
+        recognizer.operation_timeout = 15
+        microphone.return_value.__enter__.return_value = object()
+
+        self.assertEqual(listen(), "turn on the lights")
+        self.assertEqual(recognizer.listen.call_count, 2)
+
+
+class MicrophoneTestDiagnostics(unittest.TestCase):
+    @patch("core.audio_io._configured_microphone_index", return_value=3)
+    @patch("core.audio_io.list_microphones", return_value=[(3, "Headset Microphone")])
+    @patch("core.audio_io._calibrate_microphone")
+    @patch("core.audio_io._microphone")
+    @patch("core.audio_io._new_recognizer")
+    def test_reports_captured_audio_level_and_selected_device_on_no_match(
+        self, new_recognizer, microphone, calibrate, devices, selected_index
+    ):
+        recognizer = new_recognizer.return_value
+        captured_audio = audio_io.sr.AudioData(
+            frame_data=bytes(32000),
+            sample_rate=16000,
+            sample_width=2,
+        )
+        recognizer.listen.return_value = captured_audio
+        recognizer.recognize_google.side_effect = audio_io.sr.UnknownValueError()
+        recognizer.operation_timeout = 15
+        microphone.return_value.__enter__.return_value = object()
+
+        result = audio_io.test_microphone()
+
+        self.assertIn("Captured 1.0s from Headset Microphone", result)
+        self.assertIn("signal RMS 0", result)
+        self.assertIn("could not understand it", result)
+        recognizer.recognize_google.assert_called_once_with(
+            captured_audio,
+            language=audio_io.RECOGNITION_LANGUAGE,
+        )
+
+    def test_audio_rms_uses_raw_pcm_samples(self):
+        captured_audio = audio_io.sr.AudioData(
+            frame_data=b"\x03\x00\x04\x00\x00\x00",
+            sample_rate=3,
+            sample_width=2,
+        )
+
+        self.assertEqual(_audio_signal_rms(captured_audio), 3)
+
+    def test_empty_audio_has_zero_rms(self):
+        captured_audio = audio_io.sr.AudioData(
+            frame_data=b"",
+            sample_rate=16000,
+            sample_width=2,
+        )
+
+        self.assertEqual(_audio_signal_rms(captured_audio), 0)
+
+
 class LocalCommandTests(unittest.TestCase):
+    def test_brain_startup_does_not_import_gemini(self):
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}),
+            patch("core.brain.importlib.import_module") as import_module,
+        ):
+            brain = CaspianBrain()
+
+        self.assertFalse(brain.is_online)
+        import_module.assert_not_called()
+
+    def test_gemini_initializes_on_first_general_request(self):
+        genai = MagicMock()
+        tools_module = MagicMock(CASPIAN_TOOLS=[])
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}):
+            brain = CaspianBrain()
+
+        with patch(
+            "core.brain.importlib.import_module",
+            side_effect=[genai, tools_module],
+        ) as import_module:
+            self.assertTrue(brain._initialize_gemini())
+
+        self.assertTrue(brain.is_online)
+        genai.configure.assert_called_once_with(api_key="test-key")
+        genai.GenerativeModel.assert_called_once_with(
+            "gemini-2.0-flash",
+            system_instruction=SYSTEM_PROMPT,
+            tools=[],
+        )
+        self.assertEqual(import_module.call_count, 2)
+
+    def test_gemini_import_failure_keeps_offline_fallback_available(self):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}):
+            brain = CaspianBrain()
+
+        with patch(
+            "core.brain.importlib.import_module",
+            side_effect=TimeoutError("dependency read timed out"),
+        ) as import_module:
+            response = brain.think("Tell me a story.")
+            brain.think("Tell me another story.")
+
+        self.assertIn("Gemini is unavailable", response["response"])
+        import_module.assert_called_once_with("google.generativeai")
+
+    def test_common_action_bypasses_gemini_when_online(self):
+        brain = CaspianBrain.__new__(CaspianBrain)
+        brain.model = object()
+        brain.chat = MagicMock()
+
+        intention = brain.think("What time is it?")
+
+        self.assertEqual(intention["action_name"], "get_time")
+        brain.chat.send_message.assert_not_called()
+
     def test_common_action_is_routed_without_gemini(self):
         brain = CaspianBrain.__new__(CaspianBrain)
         brain.model = None
@@ -220,8 +439,9 @@ class WakeWordTests(unittest.TestCase):
     @patch("core.audio_io._play_chime")
     @patch("core.audio_io.sr.Microphone")
     @patch("core.audio_io.sr.Recognizer")
+    @patch("core.audio_io.list_microphones", return_value=[(0, "Test microphone")])
     def test_wake_listener_returns_command_from_same_utterance(
-        self, recognizer_class, microphone_class, play_chime
+        self, list_devices, recognizer_class, microphone_class, play_chime
     ):
         recognizer = recognizer_class.return_value
         recognizer.listen.return_value = object()
@@ -229,6 +449,10 @@ class WakeWordTests(unittest.TestCase):
         microphone_class.return_value.__enter__.return_value = object()
 
         self.assertEqual(wait_for_wake_word(), "open Safari")
+        recognizer.recognize_google.assert_called_once_with(
+            recognizer.listen.return_value,
+            language=audio_io.RECOGNITION_LANGUAGE,
+        )
         play_chime.assert_called_once()
 
 
