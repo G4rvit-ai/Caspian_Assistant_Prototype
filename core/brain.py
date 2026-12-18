@@ -19,6 +19,12 @@ SYSTEM_PROMPT = (
     "• If the user is just chatting, respond warmly but concisely.\n"
     "• You may add a touch of personality, but never be annoying about it.\n"
 )
+GEMINI_API_KEY_PLACEHOLDERS = {
+    "your_api_key_here",
+    "your_actual_api_key_here",
+    "your_gemini_api_key",
+    "<your_api_key>",
+}
 
 LOCAL_COMMANDS = {
     "get_time": {"time", "what time is it", "tell me the time", "what's the time"},
@@ -26,6 +32,7 @@ LOCAL_COMMANDS = {
     "get_battery": {"battery", "battery status", "how's my battery", "how is my battery"},
     "take_screenshot": {"take a screenshot", "take screenshot", "screenshot"},
     "lock_screen": {"lock my screen", "lock the screen", "lock screen"},
+    "empty_trash": {"empty trash", "empty the trash", "empty my trash", "clear trash"},
     "toggle_dark_mode": {"toggle dark mode", "switch dark mode", "switch to dark mode"},
     "get_system_stats": {
         "system stats",
@@ -93,15 +100,24 @@ class CaspianBrain:
     """Manages the Gemini model, chat session, and conversation history."""
 
     def __init__(self):
-        self.api_key = os.getenv("GEMINI_API_KEY")
+        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        self.api_key = (
+            None
+            if api_key.casefold() in GEMINI_API_KEY_PLACEHOLDERS
+            else api_key or None
+        )
+        self.gemini_timeout_seconds = os.getenv(
+            "CASPIAN_GEMINI_TIMEOUT_SECONDS", "30"
+        ).strip()
         self.model = None
         self.chat = None
         self.genai = None
         self._gemini_initialization_attempted = False
+        self._pending_action = None
 
         if not self.api_key:
             print(
-                "\033[93mGEMINI_API_KEY not found. "
+                "\033[93mGEMINI_API_KEY is missing or still a template placeholder. "
                 "Common system commands are still available locally.\033[0m"
             )
         else:
@@ -115,6 +131,11 @@ class CaspianBrain:
 
         self._gemini_initialization_attempted = True
         try:
+            timeout = float(self.gemini_timeout_seconds)
+            if not 1 <= timeout <= 120:
+                raise ValueError(
+                    "CASPIAN_GEMINI_TIMEOUT_SECONDS must be between 1 and 120."
+                )
             genai = importlib.import_module("google.generativeai")
             tools = importlib.import_module("core.gemini_tools").CASPIAN_TOOLS
             genai.configure(api_key=self.api_key)
@@ -126,7 +147,7 @@ class CaspianBrain:
             chat = model.start_chat(enable_automatic_function_calling=False)
         except Exception as error:
             print(
-                f"\033[93mGemini could not initialize: {error}. "
+                f"\033[93mGemini could not initialize: {str(error).rstrip('. ')}. "
                 "Common system commands remain available locally.\033[0m"
             )
             return False
@@ -163,7 +184,12 @@ class CaspianBrain:
             }
 
         try:
-            response = self.chat.send_message(user_input)
+            response = self.chat.send_message(
+                user_input,
+                request_options={
+                    "timeout": float(self.gemini_timeout_seconds)
+                },
+            )
 
             # Check if the model wants to call a function
             candidates = getattr(response, "candidates", [])
@@ -179,23 +205,29 @@ class CaspianBrain:
                     "type": "chat",
                     "response": "I didn't receive a response. Could you try again?",
                 }
-            part = parts[0]
+            for part in parts:
+                function_call = getattr(part, "function_call", None)
+                action_name = getattr(function_call, "name", "")
+                if action_name:
+                    self._pending_action = action_name
+                    return {
+                        "type": "action",
+                        "action_name": action_name,
+                        "action_args": (
+                            dict(function_call.args) if function_call.args else {}
+                        ),
+                        "response": "",
+                    }
 
-            if hasattr(part, "function_call") and part.function_call.name:
-                fc = part.function_call
-                args = dict(fc.args) if fc.args else {}
-                return {
-                    "type": "action",
-                    "action_name": fc.name,
-                    "action_args": args,
-                    "response": "",  # will be filled after execution
-                }
-            else:
-                text = getattr(part, "text", "").strip()
-                return {
-                    "type": "chat",
-                    "response": text or "I'm not sure what to say.",
-                }
+            text = next(
+                (getattr(part, "text", "").strip() for part in parts
+                 if getattr(part, "text", "").strip()),
+                "",
+            )
+            return {
+                "type": "chat",
+                "response": text or "I'm not sure what to say.",
+            }
 
         except Exception as e:
             print(f"\033[91mBrain error: {e}\033[0m")
@@ -210,7 +242,11 @@ class CaspianBrain:
         generate a natural-language confirmation to speak aloud.
         """
         genai = self.genai
-        if not self.is_online or genai is None:
+        if (
+            getattr(self, "_pending_action", None) != action_name
+            or not self.is_online
+            or genai is None
+        ):
             return result
 
         try:
@@ -224,10 +260,22 @@ class CaspianBrain:
                             )
                         )
                     ]
-                )
+                ),
+                request_options={
+                    "timeout": float(self.gemini_timeout_seconds)
+                },
             )
             text = getattr(response, "text", "").strip()
             return text or result
-        except Exception:
-            # Fallback: just return the raw result
+        except Exception as error:
+            print(f"\033[93mCould not return the action result to Gemini: {error}\033[0m")
+            try:
+                self.chat = self.model.start_chat(
+                    enable_automatic_function_calling=False
+                )
+            except Exception as reset_error:
+                print(f"\033[91mCould not reset Gemini chat: {reset_error}\033[0m")
+                self.chat = None
             return result
+        finally:
+            self._pending_action = None

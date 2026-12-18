@@ -40,6 +40,8 @@ git clone https://github.com/G4rvit-ai/Caspian_Assistant_Prototype.git
 cd Caspian_Assistant_Prototype
 ```
 
+On macOS, keep the project and its virtual environment outside iCloud Drive or other on-demand synced folders. Native Python dependencies and Piper voice models can stall while those folders hydrate files.
+
 ### 2. Create a virtual environment
 ```bash
 python3 -m venv venv
@@ -90,9 +92,11 @@ Caspian_Assistant_Prototype/
 │   ├── __init__.py
 │   ├── audio_io.py      # Mic input, TTS output, wake word detection
 │   ├── brain.py         # Gemini AI with function calling & memory
+│   ├── gemini_tools.py  # Gemini function declarations
 │   └── actions.py       # macOS system actions (12 built-in)
 ├── requirements.txt
 ├── requirements-piper.txt # Optional offline Piper TTS runtime
+├── tests/
 ├── .env.example
 └── .gitignore
 ```
@@ -102,6 +106,7 @@ Caspian_Assistant_Prototype/
 | Environment Variable | Description | Default |
 |---------------------|-------------|---------|
 | `GEMINI_API_KEY` | Your Google Gemini API key | *required* |
+| `CASPIAN_GEMINI_TIMEOUT_SECONDS` | Maximum wait for each Gemini request (1–120 seconds) | `30` |
 | `CASPIAN_TTS_ENGINE` | Speech output engine: `macos` or `piper` | `macos` |
 | `CASPIAN_ACCENT` | macOS voice accent: `american`, `british`, or `australian` (`aussie` is also accepted) | `american` (`Samantha`) |
 | `CASPIAN_VOICE` | Optional custom macOS voice; used only when `CASPIAN_ACCENT` is blank. Run `say -v '?'` to list installed voices. | `Samantha` |

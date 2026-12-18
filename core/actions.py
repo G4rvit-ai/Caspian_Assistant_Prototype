@@ -3,6 +3,7 @@ import subprocess
 import datetime
 import webbrowser
 import urllib.parse
+import re
 
 import psutil
 
@@ -48,7 +49,10 @@ def get_date() -> str:
 
 def set_volume(level: int) -> str:
     """Sets the system volume to *level* (0–100)."""
-    level = max(0, min(100, int(level)))
+    parsed_level = _percentage_level(level)
+    if parsed_level is None:
+        return "Volume must be a whole number."
+    level = parsed_level
     try:
         result = subprocess.run(
             ["osascript", "-e", f"set volume output volume {level}"],
@@ -99,9 +103,16 @@ def take_screenshot() -> str:
 
 def search_web(query: str) -> str:
     """Opens a Google search for *query* in the default browser."""
+    query = query.strip()
+    if not query:
+        return "Please provide a search query."
     encoded = urllib.parse.quote_plus(query)
     url = f"https://www.google.com/search?q={encoded}"
-    webbrowser.open(url)
+    try:
+        if not webbrowser.open(url):
+            return "Couldn't open a browser for the web search."
+    except (OSError, webbrowser.Error) as error:
+        return f"Couldn't open a browser for the web search: {error}"
     return f"Searching the web for '{query}'."
 
 
@@ -111,7 +122,10 @@ def search_web(query: str) -> str:
 
 def set_brightness(level: int) -> str:
     """Sets the display brightness (0–100) via AppleScript."""
-    level = max(0, min(100, int(level)))
+    parsed_level = _percentage_level(level)
+    if parsed_level is None:
+        return "Brightness must be a whole number."
+    level = parsed_level
     value = round(level / 100, 2)
     try:
         result = subprocess.run(
@@ -124,6 +138,18 @@ def set_brightness(level: int) -> str:
         return f"Brightness set to {level}%."
     except Exception as e:
         return f"Couldn't adjust the brightness. Error: {e}"
+
+
+def _percentage_level(level: int | str) -> int | None:
+    if isinstance(level, bool):
+        return None
+    if isinstance(level, int):
+        value = level
+    elif isinstance(level, str) and re.fullmatch(r"[+-]?\d+", level.strip()):
+        value = int(level)
+    else:
+        return None
+    return max(0, min(100, value))
 
 
 # ---------------------------------------------------------------------------
@@ -209,17 +235,17 @@ def get_system_stats() -> str:
 # Map of action names to their handler functions.
 ACTION_REGISTRY = {
     "open_app": lambda args: open_app(args.get("app_name", "")),
-    "get_time": lambda args: get_time(),
-    "get_date": lambda args: get_date(),
+    "get_time": lambda _args: get_time(),
+    "get_date": lambda _args: get_date(),
     "set_volume": lambda args: set_volume(args.get("level", 50)),
-    "get_battery": lambda args: get_battery(),
-    "take_screenshot": lambda args: take_screenshot(),
+    "get_battery": lambda _args: get_battery(),
+    "take_screenshot": lambda _args: take_screenshot(),
     "search_web": lambda args: search_web(args.get("query", "")),
     "set_brightness": lambda args: set_brightness(args.get("level", 50)),
-    "lock_screen": lambda args: lock_screen(),
-    "empty_trash": lambda args: empty_trash(),
-    "toggle_dark_mode": lambda args: toggle_dark_mode(),
-    "get_system_stats": lambda args: get_system_stats(),
+    "lock_screen": lambda _args: lock_screen(),
+    "empty_trash": lambda _args: empty_trash(),
+    "toggle_dark_mode": lambda _args: toggle_dark_mode(),
+    "get_system_stats": lambda _args: get_system_stats(),
 }
 
 

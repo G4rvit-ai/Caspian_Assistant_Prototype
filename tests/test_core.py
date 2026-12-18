@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from core.actions import run_system_action, set_volume
+from core.actions import run_system_action, search_web, set_brightness, set_volume
 import core.audio_io as audio_io
 from core.audio_io import (
     _audio_signal_rms,
@@ -15,7 +15,7 @@ from core.audio_io import (
     wait_for_wake_word,
 )
 from core.brain import CaspianBrain, SYSTEM_PROMPT, _local_intention
-from main import AssistantSession, handle_input
+from main import AssistantSession, handle_input, run_voice_mode
 
 
 class RecordingBrain:
@@ -50,14 +50,12 @@ class MainTests(unittest.TestCase):
         brain = CaspianBrain.__new__(CaspianBrain)
         brain.model = None
         brain.chat = None
-        brain.report_action_result = MagicMock(
-            side_effect=AssertionError("Action result should not be rewritten")
-        )
+        brain.genai = None
+        brain._pending_action = None
 
         self.assertTrue(handle_input(brain, "What time is it?"))
         run_action.assert_called_once_with("get_time", {})
         speak.assert_called_with("The current time is 9:00 AM.")
-        brain.report_action_result.assert_not_called()
 
     @patch("main.run_system_action")
     @patch("main.speak")
@@ -84,9 +82,7 @@ class MainTests(unittest.TestCase):
             "action_name": "empty_trash",
             "action_args": {},
         })
-        brain.report_action_result = MagicMock(
-            side_effect=AssertionError("Action result should not be rewritten")
-        )
+        brain.report_action_result = MagicMock(return_value="Trash has been emptied.")
         session = AssistantSession()
 
         handle_input(brain, "empty the trash", session)
@@ -94,7 +90,9 @@ class MainTests(unittest.TestCase):
 
         run_action.assert_called_once_with("empty_trash", {})
         speak.assert_called_with("Trash has been emptied.")
-        brain.report_action_result.assert_not_called()
+        brain.report_action_result.assert_called_once_with(
+            "empty_trash", "Trash has been emptied."
+        )
 
     @patch("main.run_system_action")
     @patch("main.speak")
@@ -104,13 +102,60 @@ class MainTests(unittest.TestCase):
             "action_name": "empty_trash",
             "action_args": {},
         })
+        brain.report_action_result = MagicMock(return_value="Cancelled.")
         session = AssistantSession()
 
         handle_input(brain, "empty the trash", session)
         handle_input(brain, "no", session)
 
         run_action.assert_not_called()
+        brain.report_action_result.assert_called_once_with(
+            "empty_trash", "Action cancelled by the user; no changes were made."
+        )
         speak.assert_called_with("Okay, I won't empty the Trash.")
+
+    @patch("main.wait_for_wake_word", side_effect=["empty the trash", KeyboardInterrupt])
+    @patch("main.listen", return_value="yes")
+    @patch("main.run_system_action", return_value="Trash has been emptied.")
+    @patch("main.speak")
+    def test_voice_mode_listens_for_plain_confirmation(
+        self, speak, run_action, listen, wait_for_wake_word
+    ):
+        brain = RecordingBrain({
+            "type": "action",
+            "action_name": "empty_trash",
+            "action_args": {},
+        })
+
+        run_voice_mode(brain)
+
+        listen.assert_called_once()
+        run_action.assert_called_once_with("empty_trash", {})
+        self.assertIn("Trash has been emptied.", [call.args[0] for call in speak.call_args_list])
+
+    @patch("main.run_system_action", return_value="Trash has been emptied.")
+    @patch("main.speak")
+    def test_offline_empty_trash_action_still_requires_confirmation(
+        self, speak, run_action
+    ):
+        brain = CaspianBrain.__new__(CaspianBrain)
+        brain.model = None
+        brain.chat = None
+        brain.genai = None
+        brain._pending_action = None
+        session = AssistantSession()
+
+        handle_input(brain, "Empty the trash.", session)
+        run_action.assert_not_called()
+        speak.assert_called_with(
+            "Emptying the Trash permanently deletes its contents. "
+            "Say yes to confirm or no to cancel."
+        )
+
+        handle_input(brain, "yes", session)
+
+        run_action.assert_called_once_with("empty_trash", {})
+        speak.assert_called_with("Trash has been emptied.")
 
 
 class ActionTests(unittest.TestCase):
@@ -123,6 +168,22 @@ class ActionTests(unittest.TestCase):
         run.return_value.returncode = 1
 
         self.assertEqual(set_volume(50), "Couldn't set the volume.")
+
+    def test_invalid_action_levels_return_errors_instead_of_raising(self):
+        self.assertIn("whole number", set_volume("loud"))
+        self.assertIn("whole number", set_brightness(None))
+
+    @patch("core.actions.webbrowser.open", return_value=False)
+    def test_failed_web_search_does_not_claim_success(self, open_browser):
+        result = search_web("Python tutorials")
+
+        self.assertIn("Couldn't open a browser", result)
+        open_browser.assert_called_once()
+
+    @patch("core.actions.webbrowser.open")
+    def test_empty_web_search_is_rejected(self, open_browser):
+        self.assertEqual(search_web("  "), "Please provide a search query.")
+        open_browser.assert_not_called()
 
 
 class SpeechOutputTests(unittest.TestCase):
@@ -343,6 +404,17 @@ class MicrophoneTestDiagnostics(unittest.TestCase):
 
 
 class LocalCommandTests(unittest.TestCase):
+    def test_api_key_template_placeholder_is_treated_as_missing(self):
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": "your_api_key_here"}),
+            patch("core.brain.importlib.import_module") as import_module,
+        ):
+            brain = CaspianBrain()
+
+        self.assertIsNone(brain.api_key)
+        self.assertFalse(brain._initialize_gemini())
+        import_module.assert_not_called()
+
     def test_brain_startup_does_not_import_gemini(self):
         with (
             patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}),
@@ -374,6 +446,73 @@ class LocalCommandTests(unittest.TestCase):
         )
         self.assertEqual(import_module.call_count, 2)
 
+    def test_gemini_tool_call_after_text_is_recognized_and_result_is_returned(self):
+        brain = CaspianBrain.__new__(CaspianBrain)
+        brain.model = object()
+        brain.genai = MagicMock()
+        brain.chat = MagicMock()
+        brain.gemini_timeout_seconds = "12"
+        brain._pending_action = None
+        brain._initialize_gemini = MagicMock(return_value=True)
+        function_call = type(
+            "FunctionCall",
+            (),
+            {"name": "open_app", "args": {"app_name": "Safari"}},
+        )()
+        response = type(
+            "Response",
+            (),
+            {
+                "candidates": [
+                    type(
+                        "Candidate",
+                        (),
+                        {
+                            "content": type(
+                                "Content",
+                                (),
+                                {
+                                    "parts": [
+                                        type("TextPart", (), {"text": "Opening app"})(),
+                                        type(
+                                            "FunctionPart",
+                                            (),
+                                            {
+                                                "text": "",
+                                                "function_call": function_call,
+                                            },
+                                        )(),
+                                    ]
+                                },
+                            )()
+                        },
+                    )()
+                ]
+            },
+        )()
+        brain.chat.send_message.return_value = response
+
+        intention = brain.think("Could you launch the browser called Safari for me?")
+
+        self.assertEqual(intention["action_name"], "open_app")
+        self.assertEqual(intention["action_args"], {"app_name": "Safari"})
+        self.assertEqual(brain._pending_action, "open_app")
+        brain.chat.send_message.assert_called_once_with(
+            "Could you launch the browser called Safari for me?",
+            request_options={"timeout": 12.0},
+        )
+
+        brain.chat.send_message.return_value = type(
+            "Response", (), {"text": "Safari is open."}
+        )()
+        self.assertEqual(
+            brain.report_action_result("open_app", "Opening Safari."),
+            "Safari is open.",
+        )
+        self.assertIsNone(brain._pending_action)
+        self.assertEqual(brain.chat.send_message.call_args.kwargs["request_options"],
+                         {"timeout": 12.0})
+
     def test_gemini_import_failure_keeps_offline_fallback_available(self):
         with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}):
             brain = CaspianBrain()
@@ -387,6 +526,22 @@ class LocalCommandTests(unittest.TestCase):
 
         self.assertIn("Gemini is unavailable", response["response"])
         import_module.assert_called_once_with("google.generativeai")
+
+    def test_invalid_gemini_timeout_disables_online_mode_with_clear_message(self):
+        with patch.dict(
+            os.environ,
+            {
+                "GEMINI_API_KEY": "test-key",
+                "CASPIAN_GEMINI_TIMEOUT_SECONDS": "0",
+            },
+        ):
+            brain = CaspianBrain()
+
+        with patch("core.brain.importlib.import_module") as import_module:
+            response = brain.think("Tell me a story.")
+
+        self.assertIn("Gemini is unavailable", response["response"])
+        import_module.assert_not_called()
 
     def test_common_action_bypasses_gemini_when_online(self):
         brain = CaspianBrain.__new__(CaspianBrain)
@@ -412,6 +567,12 @@ class LocalCommandTests(unittest.TestCase):
                 "response": "",
             },
         )
+
+    def test_empty_trash_command_is_available_offline_for_confirmation(self):
+        intention = _local_intention("Empty the trash.")
+
+        self.assertEqual(intention["action_name"], "empty_trash")
+        self.assertEqual(intention["action_args"], {})
 
     def test_arguments_are_extracted_from_local_commands(self):
         intention = _local_intention("Turn the volume up to 80")

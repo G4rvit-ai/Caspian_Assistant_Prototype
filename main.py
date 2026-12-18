@@ -66,13 +66,22 @@ def handle_input(
             action_name, action_args = session.pending_confirmation
             session.pending_confirmation = None
             action_result = run_system_action(action_name, action_args)
+            brain.report_action_result(action_name, action_result)
             speak(action_result)
             return True
         if confirmation in {"no", "no thanks", "cancel", "don't"}:
+            action_name, _ = session.pending_confirmation
             session.pending_confirmation = None
+            brain.report_action_result(
+                action_name, "Action cancelled by the user; no changes were made."
+            )
             speak("Okay, I won't empty the Trash.")
             return True
+        action_name, _ = session.pending_confirmation
         session.pending_confirmation = None
+        brain.report_action_result(
+            action_name, "Action cancelled because confirmation was not given."
+        )
 
     # Exit commands
     exit_words = {"sleep", "exit", "quit", "goodbye", "shut down", "power down"}
@@ -89,6 +98,10 @@ def handle_input(
 
         if action_name == "empty_trash":
             if session is None:
+                brain.report_action_result(
+                    action_name,
+                    "Action was not run because it requires user confirmation.",
+                )
                 speak("I need a yes-or-no confirmation before emptying the Trash.")
             else:
                 session.pending_confirmation = (action_name, action_args)
@@ -99,8 +112,13 @@ def handle_input(
             return True
 
         # Execute the action
-        action_result = run_system_action(action_name, action_args)
+        try:
+            action_result = run_system_action(action_name, action_args)
+        except (TypeError, ValueError, OSError) as error:
+            print(f"\033[91mAction {action_name!r} failed: {error}\033[0m")
+            action_result = f"I couldn't complete that action: {error}"
 
+        brain.report_action_result(action_name, action_result)
         speak(action_result)
     else:
         speak(intention.get("response", "I'm not sure what to say."))
@@ -116,13 +134,19 @@ def run_voice_mode(brain: "CaspianBrain"):
 
     while True:
         try:
-            # Wait for "Hey Caspian"
-            user_input = wait_for_wake_word()
-            if not user_input:
+            if session.pending_confirmation:
                 user_input = listen()
+            else:
+                # Wait for "Hey Caspian"
+                user_input = wait_for_wake_word()
+                if not user_input:
+                    user_input = listen()
 
             if not user_input:
-                speak("I didn't catch that. Say 'Hey Caspian' to try again.")
+                if session.pending_confirmation:
+                    speak("I didn't catch that. Say yes to confirm or no to cancel.")
+                else:
+                    speak("I didn't catch that. Say 'Hey Caspian' to try again.")
                 continue
 
             if not handle_input(brain, user_input, session):
