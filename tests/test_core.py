@@ -590,8 +590,13 @@ class WakeWordTests(unittest.TestCase):
             _command_after_wake_word("Hey Caspian, what time is it?"),
             "what time is it?",
         )
+        self.assertEqual(
+            _command_after_wake_word("Hey Caspain, what time is it?"),
+            "what time is it?",
+        )
 
     def test_wake_word_without_command_returns_empty_string(self):
+        self.assertEqual(_command_after_wake_word("Caspian"), "")
         self.assertEqual(_command_after_wake_word("Hi Caspian"), "")
 
     def test_wake_word_must_start_the_utterance(self):

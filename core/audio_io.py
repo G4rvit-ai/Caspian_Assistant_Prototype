@@ -34,7 +34,8 @@ _piper_voice = None
 
 # Words that trigger activation
 WAKE_WORD_PATTERN = re.compile(
-    r"^\s*(?:(?:hey|hi)[\s,]+)?caspian\b(?:[\s,!?;:.]+(.*))?\s*$",
+    r"^\s*(?:(?:hey|hi)[\s,]+)?"
+    r"(?:caspian|caspain)\b(?:[\s,!?;:.]+(.*))?\s*$",
     re.IGNORECASE,
 )
 
@@ -215,6 +216,47 @@ def _macos_voice() -> str:
             "'australian' (also accepted: 'aussie')."
         ) from error
 
+_KOKORO_PIPELINE = None
+
+def _speak_with_kokoro(text: str):
+    global _KOKORO_PIPELINE
+    from kokoro import KPipeline
+    import soundfile as sf
+
+    if sys.platform == "darwin":
+        from phonemizer.backend.espeak.wrapper import EspeakWrapper
+
+        importlib.import_module("misaki.espeak")
+        for root in (
+            Path("/opt/homebrew/opt/espeak-ng"),
+            Path("/usr/local/opt/espeak-ng"),
+        ):
+            library = root / "lib/libespeak-ng.dylib"
+            data_path = root / "share/espeak-ng-data"
+            if library.is_file() and (data_path / "phontab").is_file():
+                EspeakWrapper.set_library(str(library))
+                EspeakWrapper.set_data_path(str(data_path))
+                break
+
+    if _KOKORO_PIPELINE is None:
+        _KOKORO_PIPELINE = KPipeline(lang_code="b")  # 'b' = British English
+
+    voice = os.getenv("CASPIAN_KOKORO_VOICE", "bm_george").strip()
+    chunks = [audio for _, _, audio in _KOKORO_PIPELINE(text, voice=voice, speed=1.05)]
+    if not chunks:
+        return
+
+    import numpy as np
+    full_audio = np.concatenate(chunks)
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        tmp_path = tmp.name
+    try:
+        sf.write(tmp_path, full_audio, 24000)
+        subprocess.run(["afplay", tmp_path], check=True)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
 
 def speak(text):
     """Speak with the configured local text-to-speech engine."""
@@ -224,9 +266,11 @@ def speak(text):
             subprocess.run(["say", "-v", _macos_voice(), text], check=True)
         elif TTS_ENGINE == "piper":
             _speak_with_piper(text)
+        elif TTS_ENGINE == "kokoro":
+            _speak_with_kokoro(text)
         else:
             raise ValueError(
-                f"Unknown CASPIAN_TTS_ENGINE '{TTS_ENGINE}'. Use 'macos' or 'piper'."
+                f"Unknown CASPIAN_TTS_ENGINE '{TTS_ENGINE}'. Use 'macos', 'piper', or 'kokoro'."
             )
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as e:
         print(f"Speech output error: {e}")
@@ -256,7 +300,10 @@ def wait_for_wake_word():
     try:
         with _microphone() as source:
             _calibrate_microphone(recognizer, source)
-            print("\033[90mWaiting for wake word ('Hey Caspian')...\033[0m")
+            print(
+                "\033[90mWaiting for wake word "
+                "('Hey Caspain', 'Hey Caspian', or 'Caspian')...\033[0m"
+            )
             while True:
                 try:
                     audio = recognizer.listen(source, timeout=3, phrase_time_limit=4)

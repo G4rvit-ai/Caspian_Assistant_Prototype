@@ -4,7 +4,7 @@ A macOS desktop voice assistant. The app runs locally, while voice transcription
 
 ## Features
 
-- 🎙️ **Wake Word Activation** — Say **"Hey Caspian"** followed by a command, or say the wake word first and speak after the chime
+- 🎙️ **Wake Word Activation** — Say **"Hey Caspain"**, **"Hey Caspian"**, or **"Caspian"** followed by a command, or say the wake word first and speak after the chime
 - 🧠 **Conversation Memory** — Multi-turn conversations; Caspian remembers context
 - 🗣️ **Voice I/O** — Listens via your microphone, speaks via macOS text-to-speech
 - ⌨️ **Text Mode** — Use `--text` flag to type commands instead of speaking
@@ -68,6 +68,17 @@ GEMINI_API_KEY=your_actual_api_key_here
 ./venv/bin/python main.py
 ```
 
+**Start Caspian automatically at login** (one-time setup; runs as a background voice assistant):
+```bash
+./venv/bin/python scripts/macos_launch_agent.py install
+```
+
+macOS may require microphone permission for the project interpreter. Logs are written to `~/Library/Logs/Caspian/assistant.log` and `assistant-error.log`. To check or remove the login agent:
+```bash
+./venv/bin/python scripts/macos_launch_agent.py status
+./venv/bin/python scripts/macos_launch_agent.py uninstall
+```
+
 **Text mode** (type commands in terminal):
 ```bash
 ./venv/bin/python main.py --text
@@ -96,6 +107,7 @@ Caspian_Assistant_Prototype/
 │   └── actions.py       # macOS system actions (12 built-in)
 ├── requirements.txt
 ├── requirements-piper.txt # Optional offline Piper TTS runtime
+├── requirements-kokoro.txt # Optional Kokoro TTS runtime
 ├── tests/
 ├── .env.example
 └── .gitignore
@@ -107,10 +119,11 @@ Caspian_Assistant_Prototype/
 |---------------------|-------------|---------|
 | `GEMINI_API_KEY` | Your Google Gemini API key | *required* |
 | `CASPIAN_GEMINI_TIMEOUT_SECONDS` | Maximum wait for each Gemini request (1–120 seconds) | `30` |
-| `CASPIAN_TTS_ENGINE` | Speech output engine: `macos` or `piper` | `macos` |
+| `CASPIAN_TTS_ENGINE` | Speech output engine: `macos`, `piper`, or `kokoro` | `macos` |
 | `CASPIAN_ACCENT` | macOS voice accent: `american`, `british`, or `australian` (`aussie` is also accepted) | `american` (`Samantha`) |
 | `CASPIAN_VOICE` | Optional custom macOS voice; used only when `CASPIAN_ACCENT` is blank. Run `say -v '?'` to list installed voices. | `Samantha` |
 | `CASPIAN_PIPER_MODEL` | Path to a Piper `.onnx` model (and its `.onnx.json` config) | *unset* |
+| `CASPIAN_KOKORO_VOICE` | Kokoro voice preset | `bm_george` |
 | `CASPIAN_MIC_DEVICE` | Input-capable microphone name or index from `--list-mics`; blank uses macOS default | *system default* |
 | `CASPIAN_MIC_CALIBRATION_SECONDS` | Ambient-noise calibration time before listening (0–5 seconds) | `1.0` |
 | `CASPIAN_MIC_ENERGY_THRESHOLD` | Optional fixed sensitivity threshold; blank enables automatic adjustment | *automatic* |
@@ -145,6 +158,17 @@ CASPIAN_PIPER_MODEL="models/your-voice.onnx"
 Piper runs locally and plays generated audio with macOS `afplay`. The Piper runtime is GPL-3.0-or-later; review its terms before redistributing an application that bundles it. Voice-model licenses are separate.
 
 The macOS accent setting selects Samantha (American), Daniel (British), or Karen (Australian). It overrides `CASPIAN_VOICE` when set. With Piper, the accent comes from the Piper model itself; choose a model with the accent you want.
+
+### Optional Kokoro voices
+
+Install the optional Kokoro runtime into the project's virtual environment:
+
+```bash
+brew install espeak-ng
+./venv/bin/python -m pip install -r requirements-kokoro.txt
+```
+
+On macOS, Kokoro uses eSpeak NG for phonemization. Caspian uses Homebrew's eSpeak NG library and phoneme data when available. Kokoro downloads its model assets when first used and needs internet access for that initial setup. Choose an available Kokoro voice preset with `CASPIAN_KOKORO_VOICE`; the Piper model path is not used by Kokoro. Kokoro uses PyTorch and may require a substantial download.
 
 ## Requirements
 
