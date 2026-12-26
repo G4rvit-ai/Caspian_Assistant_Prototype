@@ -1,10 +1,10 @@
 # 🤖 Caspian Assistant
 
-A macOS desktop voice assistant. The app runs locally, while voice transcription uses Google's speech-recognition service. Gemini powers general conversation and flexible command interpretation.
+A macOS desktop voice assistant. Voice capture is push-to-talk; transcription uses Google's speech-recognition service after you release the shortcut. Gemini powers general conversation and flexible command interpretation.
 
 ## Features
 
-- 🎙️ **Wake Word Activation** — Say **"Hey Caspain"**, **"Hey Caspian"**, or **"Caspian"** followed by a command, or say the wake word first and speak after the chime
+- 🎙️ **Push-to-Talk** — Hold **Control+Option+Space** while speaking; release the keys to send your command
 - 🧠 **Conversation Memory** — Multi-turn conversations; Caspian remembers context
 - 🗣️ **Voice I/O** — Listens via your microphone, speaks via macOS text-to-speech
 - ⌨️ **Text Mode** — Use `--text` flag to type commands instead of speaking
@@ -12,7 +12,7 @@ A macOS desktop voice assistant. The app runs locally, while voice transcription
 - 🧰 **Local Commands** — Common controls such as time, battery, app launch, volume, and brightness work without a Gemini key
 - ⚡ **Powered by Gemini** — Google's Gemini 2.0 Flash for fast, smart responses
 
-Voice mode requires an internet connection for speech transcription. Speech audio is sent to Google's recognition service; with `GEMINI_API_KEY` configured, recognized requests are also sent to Gemini. Use `--text` mode if you prefer not to use the microphone.
+While waiting for the shortcut, Caspian does not open the microphone; it monitors only keyboard events. The microphone is opened while **Control+Option+Space** is held and closed when the keys are released. The captured command is then sent to Google's recognition service for transcription. With `GEMINI_API_KEY` configured, recognized requests are also sent to Gemini. macOS may require Input Monitoring permission for the Python interpreter so the global shortcut can be detected. Use `--text` mode if you prefer not to use the microphone.
 Without `GEMINI_API_KEY`, Caspian can still perform common system commands, but general conversation and flexible command interpretation require Gemini.
 
 ## Supported Commands
@@ -68,10 +68,14 @@ GEMINI_API_KEY=your_actual_api_key_here
 ./venv/bin/python main.py
 ```
 
+You can also launch voice mode by double-clicking `Start Caspian.command` in Finder. This opens Terminal and starts Caspian; close the Terminal window or say an exit phrase to stop it. To avoid launching Terminal yourself after every sign-in, see the optional login-agent setup below.
+
 **Start Caspian automatically at login** (one-time setup; runs as a background voice assistant):
 ```bash
 ./venv/bin/python scripts/macos_launch_agent.py install
 ```
+
+If the project or virtual environment is inside iCloud Drive, create/use a Python environment outside the synced folder and pass its interpreter with `--python /absolute/path/to/python`. This avoids slow native-package imports from on-demand synced files.
 
 macOS may require microphone permission for the project interpreter. Logs are written to `~/Library/Logs/Caspian/assistant.log` and `assistant-error.log`. To check or remove the login agent:
 ```bash
@@ -168,7 +172,7 @@ brew install espeak-ng
 ./venv/bin/python -m pip install -r requirements-kokoro.txt
 ```
 
-On macOS, Kokoro uses eSpeak NG for phonemization. Caspian uses Homebrew's eSpeak NG library and phoneme data when available. Kokoro downloads its model assets when first used and needs internet access for that initial setup. Choose an available Kokoro voice preset with `CASPIAN_KOKORO_VOICE`; the Piper model path is not used by Kokoro. Kokoro uses PyTorch and may require a substantial download.
+On macOS, Kokoro uses eSpeak NG for phonemization. Caspian uses Homebrew's eSpeak NG library and phoneme data when available. Kokoro downloads its model assets when first used and needs internet access for that initial setup. The optional requirements pin a compatible Transformers 4.x release; avoid upgrading Transformers to 5.x until Kokoro compatibility and startup performance are verified. Choose an available Kokoro voice preset with `CASPIAN_KOKORO_VOICE`; the Piper model path is not used by Kokoro. Kokoro uses PyTorch and may require a substantial download.
 
 ## Requirements
 

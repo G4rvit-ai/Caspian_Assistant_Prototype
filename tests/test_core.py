@@ -8,11 +8,10 @@ from core.actions import run_system_action, search_web, set_brightness, set_volu
 import core.audio_io as audio_io
 from core.audio_io import (
     _audio_signal_rms,
-    _command_after_wake_word,
     _microphone,
     _new_recognizer,
     listen,
-    wait_for_wake_word,
+    listen_push_to_talk,
 )
 from core.brain import CaspianBrain, SYSTEM_PROMPT, _local_intention
 from main import AssistantSession, handle_input, run_voice_mode
@@ -114,12 +113,14 @@ class MainTests(unittest.TestCase):
         )
         speak.assert_called_with("Okay, I won't empty the Trash.")
 
-    @patch("main.wait_for_wake_word", side_effect=["empty the trash", KeyboardInterrupt])
-    @patch("main.listen", return_value="yes")
+    @patch(
+        "main.listen_push_to_talk",
+        side_effect=["empty the trash", "yes", KeyboardInterrupt],
+    )
     @patch("main.run_system_action", return_value="Trash has been emptied.")
     @patch("main.speak")
     def test_voice_mode_listens_for_plain_confirmation(
-        self, speak, run_action, listen, wait_for_wake_word
+        self, speak, run_action, listen_push_to_talk
     ):
         brain = RecordingBrain({
             "type": "action",
@@ -129,7 +130,7 @@ class MainTests(unittest.TestCase):
 
         run_voice_mode(brain)
 
-        listen.assert_called_once()
+        self.assertEqual(listen_push_to_talk.call_count, 3)
         run_action.assert_called_once_with("empty_trash", {})
         self.assertIn("Trash has been emptied.", [call.args[0] for call in speak.call_args_list])
 
@@ -288,13 +289,38 @@ class MicrophoneSelectionTests(unittest.TestCase):
 
         microphone.assert_not_called()
 
+    @patch("core.audio_io.keyboard.Listener")
     @patch("core.audio_io._microphone", side_effect=OSError("input access denied"))
-    def test_microphone_startup_error_preserves_cause(self, microphone):
+    def test_microphone_startup_error_preserves_cause(
+        self, microphone, listener_class
+    ):
+        listener = listener_class.return_value
+
+        def start_listener():
+            callbacks = listener_class.call_args.kwargs
+            def canonical(key):
+                if key == audio_io.keyboard.Key.ctrl_l:
+                    return audio_io.keyboard.Key.ctrl
+                if key == audio_io.keyboard.Key.alt_l:
+                    return audio_io.keyboard.Key.alt
+                if key == audio_io.keyboard.Key.space:
+                    return audio_io.keyboard.KeyCode.from_vk(
+                        audio_io.keyboard.Key.space.value.vk
+                    )
+                return key
+
+            listener.canonical.side_effect = canonical
+            callbacks["on_press"](audio_io.keyboard.Key.ctrl_l)
+            callbacks["on_press"](audio_io.keyboard.Key.alt_l)
+            callbacks["on_press"](audio_io.keyboard.Key.space)
+
+        listener.start.side_effect = start_listener
+        listener.wait.return_value = None
         with self.assertRaisesRegex(
             audio_io.VoiceInputError,
             "input access denied",
         ):
-            wait_for_wake_word()
+            listen_push_to_talk()
         microphone.assert_called_once()
 
 
@@ -584,42 +610,80 @@ class LocalCommandTests(unittest.TestCase):
         self.assertIsNone(_local_intention("Tell me a story about space"))
 
 
-class WakeWordTests(unittest.TestCase):
-    def test_command_after_wake_word_is_kept(self):
-        self.assertEqual(
-            _command_after_wake_word("Hey Caspian, what time is it?"),
-            "what time is it?",
-        )
-        self.assertEqual(
-            _command_after_wake_word("Hey Caspain, what time is it?"),
-            "what time is it?",
-        )
-
-    def test_wake_word_without_command_returns_empty_string(self):
-        self.assertEqual(_command_after_wake_word("Caspian"), "")
-        self.assertEqual(_command_after_wake_word("Hi Caspian"), "")
-
-    def test_wake_word_must_start_the_utterance(self):
-        self.assertIsNone(_command_after_wake_word("I spoke to Caspian yesterday"))
-
-    @patch("core.audio_io._play_chime")
-    @patch("core.audio_io.sr.Microphone")
-    @patch("core.audio_io.sr.Recognizer")
-    @patch("core.audio_io.list_microphones", return_value=[(0, "Test microphone")])
-    def test_wake_listener_returns_command_from_same_utterance(
-        self, list_devices, recognizer_class, microphone_class, play_chime
+class PushToTalkTests(unittest.TestCase):
+    @patch("core.audio_io._microphone")
+    @patch("core.audio_io.keyboard.Listener")
+    def test_untrusted_global_keyboard_listener_fails_without_opening_mic(
+        self, listener_class, microphone
     ):
-        recognizer = recognizer_class.return_value
-        recognizer.listen.return_value = object()
-        recognizer.recognize_google.return_value = "Hey Caspian, open Safari"
-        microphone_class.return_value.__enter__.return_value = object()
+        listener = listener_class.return_value
+        listener.IS_TRUSTED = False
 
-        self.assertEqual(wait_for_wake_word(), "open Safari")
-        recognizer.recognize_google.assert_called_once_with(
-            recognizer.listen.return_value,
-            language=audio_io.RECOGNITION_LANGUAGE,
-        )
-        play_chime.assert_called_once()
+        with self.assertRaisesRegex(
+            audio_io.VoiceInputError,
+            "has not trusted this Python process",
+        ):
+            listen_push_to_talk()
+
+        microphone.assert_not_called()
+        listener.stop.assert_called_once()
+
+    @patch("core.audio_io._microphone")
+    @patch("core.audio_io.keyboard.Listener")
+    @patch("core.audio_io.sr.Recognizer")
+    def test_microphone_opens_only_after_shortcut_and_closes_on_release(
+        self, recognizer_class, listener_class, microphone
+    ):
+        listener = listener_class.return_value
+        source = MagicMock()
+        source.CHUNK = 1024
+        source.SAMPLE_RATE = 16000
+        source.SAMPLE_WIDTH = 2
+        callbacks = {}
+        events = []
+
+        def start_listener():
+            callbacks.update(listener_class.call_args.kwargs)
+            def canonical(key):
+                if key == audio_io.keyboard.Key.ctrl_l:
+                    return audio_io.keyboard.Key.ctrl
+                if key == audio_io.keyboard.Key.alt_l:
+                    return audio_io.keyboard.Key.alt
+                if key == audio_io.keyboard.Key.space:
+                    return audio_io.keyboard.KeyCode.from_vk(
+                        audio_io.keyboard.Key.space.value.vk
+                    )
+                return key
+
+            listener.canonical.side_effect = canonical
+            callbacks["on_press"](audio_io.keyboard.Key.space)
+            callbacks["on_release"](audio_io.keyboard.Key.space)
+            microphone.assert_not_called()
+            callbacks["on_press"](audio_io.keyboard.Key.ctrl_l)
+            callbacks["on_press"](audio_io.keyboard.Key.alt_l)
+            callbacks["on_press"](audio_io.keyboard.Key.space)
+            events.append("shortcut")
+
+        def open_microphone():
+            events.append("microphone")
+            return source
+
+        def read_frame(_chunk_size):
+            events.append("frame")
+            callbacks["on_release"](audio_io.keyboard.Key.space)
+            return b"\x00" * 2048
+
+        listener.start.side_effect = start_listener
+        listener.wait.return_value = None
+        source.stream.read.side_effect = read_frame
+        microphone.return_value.__enter__.side_effect = open_microphone
+        recognizer_class.return_value.recognize_google.return_value = "set a timer"
+
+        self.assertEqual(listen_push_to_talk(), "set a timer")
+        self.assertEqual(events, ["shortcut", "microphone", "frame"])
+        recognizer_class.return_value.recognize_google.assert_called_once()
+        listener.stop.assert_called_once()
+        listener.join.assert_called_once()
 
 
 if __name__ == "__main__":

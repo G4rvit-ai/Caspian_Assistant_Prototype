@@ -22,10 +22,9 @@ if TYPE_CHECKING:
 from core.audio_io import (
     VoiceInputError,
     list_microphones,
-    listen,
+    listen_push_to_talk,
     speak,
     test_microphone,
-    wait_for_wake_word,
 )
 from core.actions import run_system_action
 
@@ -127,26 +126,20 @@ def handle_input(
 
 
 def run_voice_mode(brain: "CaspianBrain"):
-    """Main loop for voice-controlled mode with wake word detection."""
+    """Main loop for voice control using the push-to-talk shortcut."""
     session = AssistantSession()
     greeting = _time_greeting()
     speak(f"{greeting}. Caspian is online and ready.")
 
     while True:
         try:
-            if session.pending_confirmation:
-                user_input = listen()
-            else:
-                # Wait for "Hey Caspian"
-                user_input = wait_for_wake_word()
-                if not user_input:
-                    user_input = listen()
+            user_input = listen_push_to_talk()
 
             if not user_input:
                 if session.pending_confirmation:
                     speak("I didn't catch that. Say yes to confirm or no to cancel.")
                 else:
-                    speak("I didn't catch that. Say 'Hey Caspian' to try again.")
+                    speak("I didn't catch that. Hold Control, Option, and Space to try again.")
                 continue
 
             if not handle_input(brain, user_input, session):
@@ -159,8 +152,8 @@ def run_voice_mode(brain: "CaspianBrain"):
         except VoiceInputError as e:
             print(f"\033[91mVoice input error: {e}\033[0m")
             speak(
-                "I can't use voice input right now. Check microphone access, "
-                "the selected input, and your internet connection."
+                "I can't use voice input right now. Check keyboard and microphone "
+                "permissions, the selected input, and your internet connection."
             )
             break
 

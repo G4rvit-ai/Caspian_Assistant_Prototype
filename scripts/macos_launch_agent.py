@@ -50,16 +50,17 @@ def _launchctl(
     return result
 
 
-def install() -> None:
+def install(python_path: Path | None = None) -> None:
     if sys.platform != "darwin":
         raise RuntimeError("Caspian's login agent can only be installed on macOS.")
 
-    python = PROJECT_ROOT / "venv" / "bin" / "python"
+    python = (python_path or PROJECT_ROOT / "venv" / "bin" / "python").expanduser()
     if not python.is_file():
         raise RuntimeError(
-            f"Project interpreter not found at {python}. "
-            "Create the venv and install project requirements first."
+            f"Python interpreter not found at {python}. "
+            "Install the project runtime dependencies for this interpreter first."
         )
+    python = python.resolve()
 
     PLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -69,7 +70,9 @@ def install() -> None:
 
     temporary_path = PLIST_PATH.with_suffix(".plist.tmp")
     try:
-        temporary_path.write_bytes(plistlib.dumps(build_agent_plist()))
+        temporary_path.write_bytes(
+            plistlib.dumps(build_agent_plist(python_path=python))
+        )
         temporary_path.chmod(0o600)
         temporary_path.replace(PLIST_PATH)
     finally:
@@ -106,10 +109,15 @@ def status() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("install", "uninstall", "status"))
+    parser.add_argument(
+        "--python",
+        type=Path,
+        help="Python interpreter to run Caspian with (defaults to the project venv).",
+    )
     args = parser.parse_args()
     try:
         if args.action == "install":
-            install()
+            install(args.python)
             return 0
         if args.action == "uninstall":
             uninstall()

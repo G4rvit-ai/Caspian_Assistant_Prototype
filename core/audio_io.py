@@ -2,14 +2,15 @@ import array
 import importlib
 import math
 import os
-import re
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import wave
 from pathlib import Path
 
 import speech_recognition as sr
+from pynput import keyboard
 
 VOICE = os.getenv("CASPIAN_VOICE", os.getenv("FRIDAY_VOICE", "Samantha"))
 ACCENT = os.getenv("CASPIAN_ACCENT", "").strip().lower()
@@ -32,12 +33,7 @@ SPEECH_RECOGNITION_TIMEOUT_SECONDS = os.getenv(
 ).strip()
 _piper_voice = None
 
-# Words that trigger activation
-WAKE_WORD_PATTERN = re.compile(
-    r"^\s*(?:(?:hey|hi)[\s,]+)?"
-    r"(?:caspian|caspain)\b(?:[\s,!?;:.]+(.*))?\s*$",
-    re.IGNORECASE,
-)
+_PUSH_TO_TALK_MAX_SECONDS = 30
 
 
 class VoiceInputError(RuntimeError):
@@ -153,14 +149,6 @@ def _audio_signal_rms(audio: sr.AudioData) -> int:
     if not samples:
         return 0
     return round(math.sqrt(sum(sample * sample for sample in samples) / len(samples)))
-
-
-def _command_after_wake_word(text: str) -> str | None:
-    """Return speech following a leading wake phrase, or None if not activated."""
-    match = WAKE_WORD_PATTERN.match(text)
-    if match is None:
-        return None
-    return (match.group(1) or "").strip()
 
 
 def _load_piper_voice():
@@ -291,48 +279,112 @@ def _play_chime():
         pass  # Not critical if the chime fails
 
 
-def wait_for_wake_word():
-    """
-    Listen in short bursts until a wake phrase is detected.
-    Returns any command spoken immediately after the wake phrase.
-    """
+def listen_push_to_talk() -> str:
+    """Record a command only while Control+Option+Space is held."""
     recognizer = _new_recognizer()
+    pressed: set[object] = set()
+    recording_started = Event()
+    recording_released = Event()
+    hotkey_active = Event()
+    hotkey_keys = set(keyboard.HotKey.parse("<ctrl>+<alt>+<space>"))
+
+    def hotkey_is_down() -> bool:
+        return hotkey_keys.issubset(pressed)
+
+    def on_press(key: object) -> None:
+        pressed.add(listener.canonical(key))
+        if hotkey_is_down() and not hotkey_active.is_set():
+            hotkey_active.set()
+            recording_started.set()
+
+    def on_release(key: object) -> None:
+        pressed.discard(listener.canonical(key))
+        if hotkey_active.is_set() and not hotkey_is_down():
+            recording_released.set()
+
+    listener = keyboard.Listener(on_press=on_press, on_release=on_release)
+    listener_started = False
     try:
-        with _microphone() as source:
-            _calibrate_microphone(recognizer, source)
-            print(
-                "\033[90mWaiting for wake word "
-                "('Hey Caspain', 'Hey Caspian', or 'Caspian')...\033[0m"
+        try:
+            listener.start()
+            listener_started = True
+            listener.wait()
+        except (OSError, RuntimeError) as e:
+            raise VoiceInputError(
+                "The global push-to-talk shortcut is unavailable. Allow "
+                "Accessibility and Input Monitoring for Caspian's Python "
+                "interpreter in macOS System Settings > Privacy & Security, "
+                f"then restart Caspian. Details: {e}"
+            ) from e
+
+        if not listener.IS_TRUSTED:
+            raise VoiceInputError(
+                "macOS has not trusted this Python process for global keyboard "
+                "events. Add /opt/anaconda3/bin/python3.12 under System Settings "
+                "> Privacy & Security > Accessibility, then restart Caspian."
             )
-            while True:
-                try:
-                    audio = recognizer.listen(source, timeout=3, phrase_time_limit=4)
-                    text = recognizer.recognize_google(
-                        audio,
-                        language=RECOGNITION_LANGUAGE,
-                    )
-                    command = _command_after_wake_word(text)
-                    if command is not None:
-                        print("\033[93m✦ Wake word detected!\033[0m")
-                        _play_chime()
-                        if command:
-                            print(f"\033[94mYou:\033[0m {command}")
-                        return command
-                except sr.WaitTimeoutError:
-                    continue
-                except sr.UnknownValueError:
-                    continue
-                except sr.RequestError as e:
-                    raise VoiceInputError(
-                        f"Speech recognition failed or timed out: {e}. "
-                        "Check your internet connection and "
-                        "CASPIAN_STT_TIMEOUT_SECONDS."
-                    ) from e
-    except (OSError, AttributeError, ImportError) as e:
-        raise VoiceInputError(
-            f"Could not open the microphone ({e}). Check microphone permissions and "
-            "input selection in macOS System Settings > Privacy & Security > Microphone."
-        ) from e
+
+        print(
+            "\033[90mHold Control+Option+Space to speak; "
+            "release the keys to send your command.\033[0m"
+        )
+        while not recording_started.wait(timeout=0.25):
+            if not listener.is_alive():
+                raise VoiceInputError("The global keyboard listener stopped.")
+
+        if recording_released.is_set():
+            return ""
+
+        frames = []
+        try:
+            with _microphone() as source:
+                print("\033[92m● Recording; release the shortcut to send...\033[0m")
+                max_chunks = int(
+                    source.SAMPLE_RATE * _PUSH_TO_TALK_MAX_SECONDS / source.CHUNK
+                )
+                while (
+                    not recording_released.is_set()
+                    and len(frames) < max_chunks
+                ):
+                    frames.append(source.stream.read(source.CHUNK))
+        except (OSError, AttributeError, ImportError) as e:
+            raise VoiceInputError(
+                f"Could not open the microphone ({e}). Check microphone permissions "
+                "and input selection in macOS System Settings > Privacy & Security > Microphone."
+            ) from e
+
+        if not frames:
+            return ""
+        if len(frames) >= max_chunks and not recording_released.is_set():
+            print("Maximum recording time reached.")
+
+        audio = sr.AudioData(
+            b"".join(frames),
+            source.SAMPLE_RATE,
+            source.SAMPLE_WIDTH,
+        )
+        print("Processing...")
+        try:
+            text = recognizer.recognize_google(
+                audio,
+                language=RECOGNITION_LANGUAGE,
+            )
+        except sr.UnknownValueError:
+            print("I couldn't make that out; try again.")
+            return ""
+        except sr.RequestError as e:
+            raise VoiceInputError(
+                f"Speech recognition failed or timed out: {e}. "
+                "Check your internet connection and "
+                "CASPIAN_STT_TIMEOUT_SECONDS."
+            ) from e
+
+        print(f"\033[94mYou:\033[0m {text}")
+        return text.strip()
+    finally:
+        if listener_started:
+            listener.stop()
+            listener.join()
 
 
 def listen():
