@@ -1,6 +1,15 @@
 import importlib
+import json
 import os
 import re
+
+from core.local_brain import (
+    DEFAULT_OLLAMA_HOST,
+    DEFAULT_OLLAMA_MODEL,
+    DEFAULT_OLLAMA_TIMEOUT_SECONDS,
+    OLLAMA_TOOLS,
+    OllamaClient,
+)
 
 # ---------------------------------------------------------------------------
 # System prompt — Caspian's personality
@@ -92,12 +101,39 @@ def _local_intention(user_input: str) -> dict | None:
     return None
 
 
+def _parse_tool_arguments(arguments) -> dict:
+    """Normalize tool arguments returned by Ollama (dict or JSON string)."""
+    if isinstance(arguments, dict):
+        return arguments
+    if isinstance(arguments, str):
+        try:
+            parsed = json.loads(arguments)
+        except ValueError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+_THINK_BLOCK = re.compile(
+    "<" + "think" + ">.*?</" + "think" + ">", flags=re.DOTALL
+)
+
+
+def _clean_local_text(text) -> str:
+    """Remove any leaked reasoning blocks from spoken local-model text."""
+    content = _THINK_BLOCK.sub("", str(text or ""))
+    return content.strip()
+
+
+LOCAL_MESSAGE_LIMIT = 24
+
+
 # ---------------------------------------------------------------------------
 # CaspianBrain class
 # ---------------------------------------------------------------------------
 
 class CaspianBrain:
-    """Manages the Gemini model, chat session, and conversation history."""
+    """Manages the local Ollama or Gemini model, chat session, and history."""
 
     def __init__(self):
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -109,19 +145,94 @@ class CaspianBrain:
         self.gemini_timeout_seconds = os.getenv(
             "CASPIAN_GEMINI_TIMEOUT_SECONDS", "30"
         ).strip()
+        self.backend = (
+            os.getenv("CASPIAN_BRAIN_BACKEND", "gemini").strip().lower() or "gemini"
+        )
+        if self.backend not in {"gemini", "local", "auto"}:
+            print(
+                f"\033[93mUnknown CASPIAN_BRAIN_BACKEND '{self.backend}'. "
+                "Use 'gemini', 'local', or 'auto'; falling back to gemini.\033[0m"
+            )
+            self.backend = "gemini"
+        self.ollama_host = (
+            os.getenv("CASPIAN_OLLAMA_HOST", DEFAULT_OLLAMA_HOST).strip()
+            or DEFAULT_OLLAMA_HOST
+        )
+        self.ollama_model = (
+            os.getenv("CASPIAN_OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL).strip()
+            or DEFAULT_OLLAMA_MODEL
+        )
+        self.ollama_timeout_seconds = os.getenv(
+            "CASPIAN_OLLAMA_TIMEOUT_SECONDS", DEFAULT_OLLAMA_TIMEOUT_SECONDS
+        ).strip()
         self.model = None
         self.chat = None
         self.genai = None
+        self.local_client = None
+        self.local_messages = []
         self._gemini_initialization_attempted = False
+        self._local_initialization_attempted = False
+        self._active_backend = None
         self._pending_action = None
 
-        if not self.api_key:
+        if self.backend == "gemini":
+            if not self.api_key:
+                print(
+                    "\033[93mGEMINI_API_KEY is missing or still a template placeholder. "
+                    "Common system commands are still available locally.\033[0m"
+                )
+            else:
+                print("Gemini is configured and will load when needed.")
+        elif self.backend == "local":
             print(
-                "\033[93mGEMINI_API_KEY is missing or still a template placeholder. "
-                "Common system commands are still available locally.\033[0m"
+                f"Local model '{self.ollama_model}' via Ollama is configured "
+                "and will load when needed."
             )
         else:
-            print("Gemini is configured and will load when needed.")
+            print(
+                f"Local model '{self.ollama_model}' via Ollama is preferred; "
+                "Gemini is used only if Ollama is unavailable."
+            )
+
+    def _initialize_local(self) -> bool:
+        if self.local_client is not None:
+            return True
+        if self._local_initialization_attempted:
+            return False
+
+        self._local_initialization_attempted = True
+        try:
+            timeout = float(self.ollama_timeout_seconds)
+            if not 1 <= timeout <= 300:
+                raise ValueError(
+                    "CASPIAN_OLLAMA_TIMEOUT_SECONDS must be between 1 and 300."
+                )
+            client = OllamaClient(
+                self.ollama_host, self.ollama_model, timeout
+            )
+            models = client.list_models()
+        except Exception as error:
+            print(
+                f"\033[93mLocal model could not initialize: {str(error).rstrip('. ')}. "
+                "Common system commands remain available locally.\033[0m"
+            )
+            return False
+
+        model_installed = any(
+            name == self.ollama_model
+            or name.split(":", 1)[0] == self.ollama_model
+            for name in models
+        )
+        if not model_installed:
+            print(
+                f"\033[93mOllama model '{self.ollama_model}' is not installed. "
+                f"Run: ollama pull {self.ollama_model}\033[0m"
+            )
+            return False
+
+        self.local_client = client
+        print(f"\033[92m✓ Brain online (local Ollama · {self.ollama_model})\033[0m")
+        return True
 
     def _initialize_gemini(self) -> bool:
         if self.model is not None and self.chat is not None:
@@ -155,12 +266,91 @@ class CaspianBrain:
         self.genai = genai
         self.model = model
         self.chat = chat
+        self._active_backend = "gemini"
         print("\033[92m✓ Brain online (Gemini 2.0 Flash)\033[0m")
         return True
 
     @property
     def is_online(self) -> bool:
-        return self.model is not None
+        return self.model is not None or self.local_client is not None
+
+    def _trim_local_messages(self) -> None:
+        """Keep recent turns and always start history with a user message."""
+        while len(self.local_messages) > LOCAL_MESSAGE_LIMIT:
+            self.local_messages.pop(0)
+        while self.local_messages and self.local_messages[0].get("role") != "user":
+            self.local_messages.pop(0)
+
+    def _think_local(self, user_input: str) -> dict:
+        self.local_messages.append({"role": "user", "content": user_input})
+        try:
+            message = self.local_client.chat(
+                [{"role": "system", "content": SYSTEM_PROMPT}, *self.local_messages],
+                tools=OLLAMA_TOOLS,
+            )
+        except Exception as error:
+            self.local_messages.pop()
+            print(f"\033[91mLocal brain error: {error}\033[0m")
+            return {
+                "type": "chat",
+                "response": "The local model had a brief interruption. Could you try again?",
+            }
+
+        tool_calls = message.get("tool_calls") or []
+        for tool_call in tool_calls:
+            function = tool_call.get("function") or {}
+            action_name = str(function.get("name") or "").strip()
+            if not action_name:
+                continue
+            self.local_messages.append(
+                {
+                    "role": "assistant",
+                    "content": message.get("content", ""),
+                    "tool_calls": [tool_call],
+                }
+            )
+            self._trim_local_messages()
+            self._pending_action = action_name
+            self._active_backend = "local"
+            return {
+                "type": "action",
+                "action_name": action_name,
+                "action_args": _parse_tool_arguments(function.get("arguments")),
+                "response": "",
+            }
+
+        content = _clean_local_text(message.get("content", ""))
+        self.local_messages.append({"role": "assistant", "content": content})
+        self._trim_local_messages()
+        self._active_backend = "local"
+        return {
+            "type": "chat",
+            "response": content or "I'm not sure what to say.",
+        }
+
+    def _report_local_action_result(self, action_name: str, result: str) -> str:
+        self.local_messages.append(
+            {"role": "tool", "tool_name": action_name, "content": result}
+        )
+        self._trim_local_messages()
+        try:
+            message = self.local_client.chat(
+                [{"role": "system", "content": SYSTEM_PROMPT}, *self.local_messages],
+                tools=OLLAMA_TOOLS,
+            )
+        except Exception as error:
+            print(
+                f"\033[93mCould not return the action result to the local model: {error}\033[0m"
+            )
+            self.local_messages = []
+            return result
+
+        content = _clean_local_text(message.get("content", ""))
+        if content:
+            self.local_messages.append({"role": "assistant", "content": content})
+            self._trim_local_messages()
+            return content
+        return result
 
     def think(self, user_input: str) -> dict:
         """
@@ -175,6 +365,19 @@ class CaspianBrain:
         local_intention = _local_intention(user_input)
         if local_intention is not None:
             return local_intention
+
+        backend = getattr(self, "backend", "gemini")
+        if backend in {"local", "auto"}:
+            if self._initialize_local():
+                self._active_backend = "local"
+                return self._think_local(user_input)
+            if backend == "local":
+                return {
+                    "type": "chat",
+                    "response": "The local Ollama model is unavailable. Make sure Ollama is "
+                                f"running and the '{self.ollama_model}' model is installed "
+                                f"(run: ollama pull {self.ollama_model}).",
+                }
 
         if not self._initialize_gemini():
             return {
@@ -241,12 +444,19 @@ class CaspianBrain:
         Feed the result of a function call back to the model so it can
         generate a natural-language confirmation to speak aloud.
         """
-        genai = self.genai
+        if getattr(self, "_pending_action", None) != action_name:
+            return result
         if (
-            getattr(self, "_pending_action", None) != action_name
-            or not self.is_online
-            or genai is None
+            getattr(self, "_active_backend", None) == "local"
+            and self.local_client is not None
         ):
+            try:
+                return self._report_local_action_result(action_name, result)
+            finally:
+                self._pending_action = None
+
+        genai = self.genai
+        if not self.is_online or genai is None:
             return result
 
         try:

@@ -14,6 +14,7 @@ from core.audio_io import (
     listen_push_to_talk,
 )
 from core.brain import CaspianBrain, SYSTEM_PROMPT, _local_intention
+from core.local_brain import OLLAMA_TOOLS, OllamaError
 from main import AssistantSession, handle_input, run_voice_mode
 
 
@@ -432,7 +433,13 @@ class MicrophoneTestDiagnostics(unittest.TestCase):
 class LocalCommandTests(unittest.TestCase):
     def test_api_key_template_placeholder_is_treated_as_missing(self):
         with (
-            patch.dict(os.environ, {"GEMINI_API_KEY": "your_api_key_here"}),
+            patch.dict(
+                os.environ,
+                {
+                    "GEMINI_API_KEY": "your_api_key_here",
+                    "CASPIAN_BRAIN_BACKEND": "gemini",
+                },
+            ),
             patch("core.brain.importlib.import_module") as import_module,
         ):
             brain = CaspianBrain()
@@ -443,7 +450,10 @@ class LocalCommandTests(unittest.TestCase):
 
     def test_brain_startup_does_not_import_gemini(self):
         with (
-            patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}),
+            patch.dict(
+                os.environ,
+                {"GEMINI_API_KEY": "test-key", "CASPIAN_BRAIN_BACKEND": "gemini"},
+            ),
             patch("core.brain.importlib.import_module") as import_module,
         ):
             brain = CaspianBrain()
@@ -454,7 +464,10 @@ class LocalCommandTests(unittest.TestCase):
     def test_gemini_initializes_on_first_general_request(self):
         genai = MagicMock()
         tools_module = MagicMock(CASPIAN_TOOLS=[])
-        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}):
+        with patch.dict(
+            os.environ,
+            {"GEMINI_API_KEY": "test-key", "CASPIAN_BRAIN_BACKEND": "gemini"},
+        ):
             brain = CaspianBrain()
 
         with patch(
@@ -540,7 +553,10 @@ class LocalCommandTests(unittest.TestCase):
                          {"timeout": 12.0})
 
     def test_gemini_import_failure_keeps_offline_fallback_available(self):
-        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}):
+        with patch.dict(
+            os.environ,
+            {"GEMINI_API_KEY": "test-key", "CASPIAN_BRAIN_BACKEND": "gemini"},
+        ):
             brain = CaspianBrain()
 
         with patch(
@@ -558,6 +574,7 @@ class LocalCommandTests(unittest.TestCase):
             os.environ,
             {
                 "GEMINI_API_KEY": "test-key",
+                "CASPIAN_BRAIN_BACKEND": "gemini",
                 "CASPIAN_GEMINI_TIMEOUT_SECONDS": "0",
             },
         ):
@@ -608,6 +625,156 @@ class LocalCommandTests(unittest.TestCase):
 
     def test_unrecognized_request_is_not_guessed(self):
         self.assertIsNone(_local_intention("Tell me a story about space"))
+
+
+class LocalBrainTests(unittest.TestCase):
+    def _local_brain(self, **env):
+        values = {
+            "CASPIAN_BRAIN_BACKEND": "local",
+            "CASPIAN_OLLAMA_MODEL": "qwen2.5:3b",
+        }
+        values.update(env)
+        with patch.dict(os.environ, values):
+            return CaspianBrain()
+
+    def test_local_backend_initializes_and_chats_with_ollama(self):
+        brain = self._local_brain()
+        client = MagicMock()
+        client.list_models.return_value = ["qwen2.5:3b"]
+        client.chat.return_value = {"role": "assistant", "content": "Hello locally."}
+
+        with patch("core.brain.OllamaClient", return_value=client) as client_class:
+            intention = brain.think("Tell me a story.")
+
+        self.assertEqual(intention, {"type": "chat", "response": "Hello locally."})
+        client_class.assert_called_once_with(
+            "http://127.0.0.1:11434", "qwen2.5:3b", 90.0
+        )
+        messages = client.chat.call_args.args[0]
+        self.assertEqual(messages[0], {"role": "system", "content": SYSTEM_PROMPT})
+        self.assertEqual(messages[-1], {"role": "user", "content": "Tell me a story."})
+        self.assertEqual(client.chat.call_args.kwargs["tools"], OLLAMA_TOOLS)
+
+    def test_local_backend_tool_call_and_action_result_round_trip(self):
+        brain = self._local_brain()
+        client = MagicMock()
+        client.list_models.return_value = ["qwen2.5:3b"]
+        client.chat.side_effect = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "function": {
+                            "name": "open_app",
+                            "arguments": {"app_name": "Safari"},
+                        }
+                    }
+                ],
+            },
+            {"role": "assistant", "content": "Safari is open."},
+        ]
+
+        with patch("core.brain.OllamaClient", return_value=client):
+            intention = brain.think("Could you launch the browser called Safari?")
+            confirmation = brain.report_action_result("open_app", "Opening Safari.")
+
+        self.assertEqual(intention["type"], "action")
+        self.assertEqual(intention["action_name"], "open_app")
+        self.assertEqual(intention["action_args"], {"app_name": "Safari"})
+        self.assertEqual(confirmation, "Safari is open.")
+        sent_messages = client.chat.call_args.args[0]
+        self.assertEqual(
+            sent_messages[-1],
+            {"role": "tool", "tool_name": "open_app", "content": "Opening Safari."},
+        )
+
+    def test_local_backend_parses_json_string_arguments(self):
+        brain = self._local_brain()
+        client = MagicMock()
+        client.list_models.return_value = ["qwen2.5:3b"]
+        client.chat.return_value = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "function": {
+                        "name": "set_volume",
+                        "arguments": '{"level": 40}',
+                    }
+                }
+            ],
+        }
+
+        with patch("core.brain.OllamaClient", return_value=client):
+            intention = brain.think("Could you make the sound quieter?")
+
+        self.assertEqual(intention["action_name"], "set_volume")
+        self.assertEqual(intention["action_args"], {"level": 40})
+
+    def test_local_backend_strips_thinking_blocks_from_spoken_text(self):
+        brain = self._local_brain()
+        client = MagicMock()
+        client.list_models.return_value = ["qwen2.5:3b"]
+        client.chat.return_value = {
+            "role": "assistant",
+            "content": "<thi" + "nk>hidden reasoning</thi" + "nk>Hello there.",
+        }
+
+        with patch("core.brain.OllamaClient", return_value=client):
+            intention = brain.think("Say hello.")
+
+        self.assertEqual(intention["response"], "Hello there.")
+
+    def test_local_backend_reports_missing_model(self):
+        brain = self._local_brain()
+        client = MagicMock()
+        client.list_models.return_value = ["llama3.2:3b"]
+
+        with patch("core.brain.OllamaClient", return_value=client):
+            intention = brain.think("Tell me a story.")
+
+        self.assertIn("ollama pull qwen2.5:3b", intention["response"])
+        client.chat.assert_not_called()
+
+    def test_local_backend_reports_unavailable_server_without_crashing(self):
+        brain = self._local_brain()
+        client = MagicMock()
+        client.list_models.side_effect = OllamaError("Could not reach Ollama")
+
+        with patch("core.brain.OllamaClient", return_value=client):
+            first = brain.think("Tell me a story.")
+            second = brain.think("Tell me another.")
+
+        self.assertIn("local Ollama model is unavailable", first["response"])
+        self.assertEqual(first, second)
+        client.list_models.assert_called_once()
+
+    def test_auto_backend_falls_back_to_gemini_when_local_unavailable(self):
+        with patch.dict(
+            os.environ,
+            {
+                "CASPIAN_BRAIN_BACKEND": "auto",
+                "GEMINI_API_KEY": "test-key",
+            },
+        ):
+            brain = CaspianBrain()
+        client = MagicMock()
+        client.list_models.side_effect = OllamaError("offline")
+        genai = MagicMock()
+        tools_module = MagicMock(CASPIAN_TOOLS=[])
+
+        with (
+            patch("core.brain.OllamaClient", return_value=client),
+            patch(
+                "core.brain.importlib.import_module",
+                side_effect=[genai, tools_module],
+            ),
+        ):
+            brain.think("Tell me a story.")
+
+        genai.GenerativeModel.assert_called_once()
+        self.assertEqual(brain._active_backend, "gemini")
 
 
 class PushToTalkTests(unittest.TestCase):
