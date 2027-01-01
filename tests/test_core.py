@@ -1,8 +1,12 @@
 import os
+import plistlib
+import shlex
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import main as main_module
 
 from core.actions import run_system_action, search_web, set_brightness, set_volume
 import core.audio_io as audio_io
@@ -15,7 +19,11 @@ from core.audio_io import (
 )
 from core.brain import CaspianBrain, SYSTEM_PROMPT, _local_intention
 from core.local_brain import OLLAMA_TOOLS, OllamaError
-from main import AssistantSession, handle_input, run_voice_mode
+from core import wake_word as wake_word_module
+from core.wake_word import wait_for_wake_word, wake_word_matches
+from main import AssistantSession, handle_input, run_voice_mode, run_wake_word_mode
+from scripts.build_macos_app import build_app, launcher_source
+from scripts.macos_launch_agent import build_agent_plist
 
 
 class RecordingBrain:
@@ -625,6 +633,194 @@ class LocalCommandTests(unittest.TestCase):
 
     def test_unrecognized_request_is_not_guessed(self):
         self.assertIsNone(_local_intention("Tell me a story about space"))
+
+
+class WakeWordTests(unittest.TestCase):
+    def test_matches_wake_word_variants(self):
+        for text in (
+            "caspian",
+            "hey caspian",
+            "the caspian",
+            "hey caspian what time is it",
+            "cassian are you there",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(wake_word_matches(text, "caspian"))
+
+    def test_ignores_unrelated_speech(self):
+        for text in ("what time is it", "casino night", "open safari", "hello there"):
+            with self.subTest(text=text):
+                self.assertFalse(wake_word_matches(text, "caspian"))
+
+    def test_custom_wake_word_uses_last_word(self):
+        self.assertTrue(wake_word_matches("hey jarvis", "hey jarvis"))
+        self.assertFalse(wake_word_matches("hey caspian", "hey jarvis"))
+
+    def test_wait_for_wake_word_returns_when_partial_result_matches(self):
+        class FakeStream:
+            reads = 0
+
+            def read(self, size, exception_on_overflow=False):
+                self.reads += 1
+                return b"\x00" * size
+
+        class FakeRecognizer:
+            def __init__(self):
+                self.partials = iter(["hello there", "the caspian"])
+
+            def AcceptWaveform(self, data):
+                return False
+
+            def PartialResult(self):
+                return '{"partial": "%s"}' % next(self.partials)
+
+        class FakeMic:
+            def __init__(self, source):
+                self.source = source
+
+            def __enter__(self):
+                return self.source
+
+            def __exit__(self, *args):
+                return False
+
+        source = type("Source", (), {"stream": FakeStream()})()
+        with (
+            patch.object(
+                wake_word_module, "_create_recognizer", return_value=FakeRecognizer()
+            ),
+            patch.object(
+                wake_word_module, "_microphone", return_value=FakeMic(source)
+            ) as microphone,
+        ):
+            self.assertTrue(wait_for_wake_word("caspian"))
+
+        microphone.assert_called_once_with(sample_rate=16000)
+        self.assertEqual(source.stream.reads, 2)
+
+    def test_microphone_failure_becomes_voice_input_error(self):
+        with (
+            patch.object(
+                wake_word_module,
+                "_create_recognizer",
+                return_value=MagicMock(),
+            ),
+            patch.object(
+                wake_word_module, "_microphone", side_effect=OSError("no mic")
+            ),
+        ):
+            with self.assertRaises(audio_io.VoiceInputError):
+                wait_for_wake_word("caspian")
+
+
+class WakeWordLoopTests(unittest.TestCase):
+    @patch("main.wait_for_wake_word", side_effect=[None, KeyboardInterrupt])
+    @patch("main.listen", return_value="tell me a joke")
+    @patch("main._play_chime")
+    @patch("main.speak")
+    def test_wake_word_mode_chimes_then_handles_command(
+        self, speak, chime, listen, wait
+    ):
+        brain = RecordingBrain({"type": "chat", "response": "Hi there."})
+
+        run_wake_word_mode(brain)
+
+        chime.assert_called_once()
+        listen.assert_called_once_with(calibration_seconds=0.3)
+        self.assertIn("Hi there.", [call.args[0] for call in speak.call_args_list])
+
+    @patch("main.wait_for_wake_word", side_effect=[None, KeyboardInterrupt])
+    @patch("main.listen", return_value="")
+    @patch("main._play_chime")
+    @patch("main.speak")
+    def test_wake_word_mode_prompts_when_no_command_was_heard(
+        self, speak, chime, listen, wait
+    ):
+        brain = RecordingBrain({"type": "chat", "response": "unused"})
+
+        run_wake_word_mode(brain)
+
+        self.assertIn(
+            "I didn't catch that. Say Hey Caspian and try again.",
+            [call.args[0] for call in speak.call_args_list],
+        )
+
+    @patch(
+        "main.wait_for_wake_word",
+        side_effect=[audio_io.VoiceInputError("mic busy"), KeyboardInterrupt],
+    )
+    @patch("main.time.sleep")
+    @patch("main.speak")
+    def test_wake_word_mode_keeps_running_after_voice_error(
+        self, speak, sleep, wait
+    ):
+        run_wake_word_mode(RecordingBrain({"type": "chat", "response": "unused"}))
+
+        sleep.assert_called_once_with(5.0)
+        self.assertEqual(wait.call_count, 2)
+
+
+class SingleInstanceTests(unittest.TestCase):
+    def test_second_instance_cannot_take_the_lock_until_first_releases(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lock_path = Path(directory) / "caspian.lock"
+            first = main_module._acquire_instance_lock(lock_path)
+            self.assertIsNotNone(first)
+            try:
+                self.assertIsNone(main_module._acquire_instance_lock(lock_path))
+            finally:
+                first.close()
+
+            second = main_module._acquire_instance_lock(lock_path)
+            self.assertIsNotNone(second)
+            second.close()
+
+
+class MacOSPackagingTests(unittest.TestCase):
+    def test_launch_agent_runs_app_bundle_and_restarts_after_errors(self):
+        plist = build_agent_plist(project_root=Path("/tmp/My Project"))
+
+        self.assertIs(plist["RunAtLoad"], True)
+        self.assertEqual(plist["KeepAlive"], {"SuccessfulExit": False})
+        self.assertEqual(
+            plist["ProgramArguments"][0],
+            "/tmp/My Project/Caspian.app/Contents/MacOS/Caspian",
+        )
+        self.assertEqual(plist["ThrottleInterval"], 10)
+
+    def test_build_macos_app_creates_native_launcher_and_plist(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "My Project"
+            python = project / "venv" / "bin" / "python"
+            framework_python = root / "framework-python"
+            framework_python.touch()
+            python.parent.mkdir(parents=True)
+            python.symlink_to(framework_python)
+            output = root / "Caspian.app"
+
+            source = launcher_source(project, python, root / "logs")
+            self.assertIn(f'"{project}"', source)
+            self.assertIn(f'"{python}"', source)
+            self.assertNotIn(str(framework_python), source)
+
+            build_app(
+                output=output,
+                project_root=project,
+                python_path=python,
+                log_dir=root / "logs",
+            )
+
+            launcher = output / "Contents" / "MacOS" / "Caspian"
+            self.assertTrue(os.access(launcher, os.X_OK))
+            binary = launcher.read_bytes()
+            self.assertIn(str(python).encode(), binary)
+            self.assertNotIn(str(framework_python).encode(), binary)
+            with open(output / "Contents" / "Info.plist", "rb") as plist_file:
+                info = plistlib.load(plist_file)
+            self.assertIs(info["LSUIElement"], True)
+            self.assertEqual(info["CFBundleExecutable"], "Caspian")
+            self.assertIn("NSMicrophoneUsageDescription", info)
 
 
 class LocalBrainTests(unittest.TestCase):

@@ -83,13 +83,16 @@ def _configured_microphone_index(
     return device_index
 
 
-def _microphone():
+def _microphone(sample_rate: int | None = None):
     """Create the configured microphone, using the system default when unset."""
     devices = list_microphones()
     device_index = _configured_microphone_index(devices)
-    if device_index is None:
-        return sr.Microphone()
-    return sr.Microphone(device_index=device_index)
+    options = {}
+    if device_index is not None:
+        options["device_index"] = device_index
+    if sample_rate is not None:
+        options["sample_rate"] = sample_rate
+    return sr.Microphone(**options)
 
 
 def _new_recognizer() -> sr.Recognizer:
@@ -124,10 +127,14 @@ def _new_recognizer() -> sr.Recognizer:
     return recognizer
 
 
-def _calibrate_microphone(recognizer: sr.Recognizer, source) -> None:
+def _calibrate_microphone(
+    recognizer: sr.Recognizer, source, seconds: float | None = None
+) -> None:
     try:
-        duration = float(MICROPHONE_CALIBRATION_SECONDS)
-    except ValueError as error:
+        duration = float(
+            MICROPHONE_CALIBRATION_SECONDS if seconds is None else seconds
+        )
+    except (TypeError, ValueError) as error:
         raise VoiceInputError(
             "CASPIAN_MIC_CALIBRATION_SECONDS must be between 0 and 5."
         ) from error
@@ -319,9 +326,11 @@ def listen_push_to_talk() -> str:
 
         if not listener.IS_TRUSTED:
             raise VoiceInputError(
-                "macOS has not trusted this Python process for global keyboard "
-                "events. Add /opt/anaconda3/bin/python3.12 under System Settings "
-                "> Privacy & Security > Accessibility, then restart Caspian."
+                "macOS has not trusted this Python process (or its app bundle) "
+                "for global keyboard events. Allow Caspian.app (or the Python "
+                f"interpreter {sys.executable}) under System Settings > "
+                "Privacy & Security > Accessibility and Input Monitoring, then "
+                "restart Caspian."
             )
 
         print(
@@ -387,14 +396,14 @@ def listen_push_to_talk() -> str:
             listener.join()
 
 
-def listen():
+def listen(calibration_seconds: float | None = None):
     """Listens to the microphone and returns the transcribed text of the user's command."""
     recognizer = _new_recognizer()
     try:
         with _microphone() as source:
             print("\033[92m● Listening for your command...\033[0m")
             for attempt in range(2):
-                _calibrate_microphone(recognizer, source)
+                _calibrate_microphone(recognizer, source, calibration_seconds)
                 try:
                     audio = recognizer.listen(source, timeout=7, phrase_time_limit=15)
                 except sr.WaitTimeoutError:

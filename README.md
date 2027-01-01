@@ -1,19 +1,23 @@
 # 🤖 Caspian Assistant
 
-A macOS desktop voice assistant. Voice capture is push-to-talk; transcription uses Google's speech-recognition service after you release the shortcut. Gemini powers general conversation and flexible command interpretation.
+A macOS desktop voice assistant. By default, hold **Control+Option+Space** while speaking via push-to-talk; the microphone opens only while the shortcut is held. An optional always-listening wake-word mode ("Hey Caspian") runs offline with Vosk. Command transcription uses Google's speech-recognition service. General conversation and flexible command interpretation can run either on a local model via [Ollama](https://ollama.com) (private and offline, no API key) or in the cloud with Gemini.
 
 ## Features
 
-- 🎙️ **Push-to-Talk** — Hold **Control+Option+Space** while speaking; release the keys to send your command
+- 🎙️ **Push-to-Talk (default)** — Hold **Control+Option+Space** while speaking; the microphone only opens while the shortcut is held
+- 🗣️ **Optional Wake Word ("Hey Caspian")** — Set `CASPIAN_VOICE_MODE="wake"` to listen in the background with an offline Vosk model, chime when called, then capture your command
+- 🖥️ **Standalone App** — Build a double-clickable `Caspian.app` and optionally install a login agent
 - 🧠 **Conversation Memory** — Multi-turn conversations; Caspian remembers context
-- 🗣️ **Voice I/O** — Listens via your microphone, speaks via macOS text-to-speech
+- 🔊 **Voice I/O** — Listens via your microphone, speaks via macOS, Piper, or Kokoro text-to-speech
 - ⌨️ **Text Mode** — Use `--text` flag to type commands instead of speaking
 - 🔧 **System Control** — 12 built-in macOS actions (see below)
-- 🧰 **Local Commands** — Common controls such as time, battery, app launch, volume, and brightness work without a Gemini key
-- ⚡ **Powered by Gemini** — Google's Gemini 2.0 Flash for fast, smart responses
+- 🧰 **Local Commands** — Common controls such as time, battery, app launch, volume, and brightness work without an API key
+- 🧠 **Local Model Option** — Run conversation and tool calling on your Mac with Ollama, fully offline and without an API key
+- ⚡ **Powered by Gemini** — Optionally use Google's Gemini 2.0 Flash for cloud responses
 
-While waiting for the shortcut, Caspian does not open the microphone; it monitors only keyboard events. The microphone is opened while **Control+Option+Space** is held and closed when the keys are released. The captured command is then sent to Google's recognition service for transcription. With `GEMINI_API_KEY` configured, recognized requests are also sent to Gemini. macOS may require Input Monitoring permission for the Python interpreter so the global shortcut can be detected. Use `--text` mode if you prefer not to use the microphone.
-Without `GEMINI_API_KEY`, Caspian can still perform common system commands, but general conversation and flexible command interpretation require Gemini.
+In the default push-to-talk mode, Caspian opens the microphone only while **Control+Option+Space** is held and needs Input Monitoring/Accessibility permission for the keyboard listener. With `CASPIAN_VOICE_MODE="wake"`, Caspian keeps the microphone open in the background while it waits for **"Caspian"** (so the macOS microphone indicator stays on). While waiting, audio is processed on-device by Vosk and is not uploaded. Once it hears the wake word, it plays a short chime and records your next sentence; the command is sent to Google's recognition service for transcription, then handled by local commands and the configured brain backend. If a turn fails (for example the network is down during transcription), wake-word mode logs the error, waits a few seconds, and keeps listening instead of exiting.
+
+Common system commands work without a brain backend. General conversation requires either the local Ollama model or a `GEMINI_API_KEY`.
 
 ## Supported Commands
 
@@ -52,32 +56,74 @@ python3 -m venv venv
 ./venv/bin/python -m pip install -r requirements.txt
 ```
 
-### 4. Set up your API key
+### 4. Choose a brain backend
+
+Copy the environment template:
 ```bash
 cp .env.example .env
 ```
-Edit `.env` and paste your [Gemini API key](https://aistudio.google.com/app/apikey):
+
+**Option A — Local model with Ollama (offline, no API key):**
+```bash
+brew install ollama
+brew services start ollama
+ollama pull qwen2.5:3b
 ```
+Then set these values in `.env`:
+```env
+CASPIAN_BRAIN_BACKEND="local"
+CASPIAN_OLLAMA_MODEL="qwen2.5:3b"
+CASPIAN_OLLAMA_HOST="http://127.0.0.1:11434"
+```
+`qwen2.5:3b` is a small tool-capable model that runs comfortably on an 8 GB Apple Silicon Mac. You can try a larger model (for example `qwen3:4b` or `llama3.2:3b`) if you have more memory, or a smaller one (`qwen2.5:1.5b`) on tighter machines. The first reply after starting Ollama loads the model into memory and takes a few seconds longer.
+
+Use `CASPIAN_BRAIN_BACKEND="auto"` to prefer Ollama when it is running and fall back to Gemini when it is not.
+
+**Option B — Gemini (cloud):**
+Paste your [Gemini API key](https://aistudio.google.com/app/apikey) into `.env`:
+```env
 GEMINI_API_KEY=your_actual_api_key_here
+CASPIAN_BRAIN_BACKEND="gemini"
 ```
 
-### 5. Run Caspian
+### 5. (Optional) Download the offline wake-word model
 
-**Voice mode** (microphone + speaker):
+```bash
+mkdir -p models
+curl -L -o /tmp/vosk-model-small-en-us-0.15.zip \
+  https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
+unzip -q /tmp/vosk-model-small-en-us-0.15.zip -d models
+```
+
+Only needed if you enable always-listening wake-word mode (`CASPIAN_VOICE_MODE="wake"` or `--wake`). The model is about 40 MB. Vosk itself is installed with `requirements.txt`.
+
+### 6. Run Caspian
+
+**Voice mode** (push-to-talk, microphone + speaker):
 ```bash
 ./venv/bin/python main.py
 ```
 
-You can also launch voice mode by double-clicking `Start Caspian.command` in Finder. This opens Terminal and starts Caspian; close the Terminal window or say an exit phrase to stop it. To avoid launching Terminal yourself after every sign-in, see the optional login-agent setup below.
+Hold **Control+Option+Space**, speak your command (for example "what time is it?"), then release to send it. The microphone is not open between commands. For the optional always-listening wake-word mode:
+```bash
+./venv/bin/python main.py --wake
+```
+
+**Standalone app (double-click, no Terminal window)**:
+```bash
+./venv/bin/python scripts/build_macos_app.py
+```
+This creates `Caspian.app` in the project folder. Double-click it in Finder, or drag it to `/Applications` or the Dock. It runs in the background without a Dock icon, logs to `~/Library/Logs/Caspian/assistant.log`, and uses the project's `venv`. You can also launch from Terminal with `Start Caspian.command`.
 
 **Start Caspian automatically at login** (one-time setup; runs as a background voice assistant):
 ```bash
 ./venv/bin/python scripts/macos_launch_agent.py install
 ```
+The agent starts at login, restarts after a crash, and waits 10 seconds between restarts. A clean exit (say "goodbye", or Ctrl-C in a manual terminal) stops it until the next login or app launch. Only one Caspian process runs at a time; opening `Caspian.app` while the background agent is already running just prints "Caspian is already running in the background" and exits.
 
-If the project or virtual environment is inside iCloud Drive, create/use a Python environment outside the synced folder and pass its interpreter with `--python /absolute/path/to/python`. This avoids slow native-package imports from on-demand synced files.
+If the project or virtual environment is inside iCloud Drive, create/use a Python environment outside the synced folder and pass its interpreter with `--python /absolute/path/to/python`. Better yet, move the project out of iCloud Drive; macOS adds extended attributes that can interfere with native packages and app bundles. This avoids slow native-package imports from on-demand synced files.
 
-macOS may require microphone permission for the project interpreter. Logs are written to `~/Library/Logs/Caspian/assistant.log` and `assistant-error.log`. To check or remove the login agent:
+macOS may require microphone permission for the project interpreter (and for `Caspian.app`). Launch the app once from Finder or run `./venv/bin/python main.py --test-mic` in Terminal to trigger the permission prompt. Logs are written to `~/Library/Logs/Caspian/assistant.log` and `assistant-error.log`. To check or remove the login agent:
 ```bash
 ./venv/bin/python scripts/macos_launch_agent.py status
 ./venv/bin/python scripts/macos_launch_agent.py uninstall
@@ -105,10 +151,15 @@ Caspian_Assistant_Prototype/
 ├── main.py              # Entry point & main loop
 ├── core/
 │   ├── __init__.py
-│   ├── audio_io.py      # Mic input, TTS output, wake word detection
-│   ├── brain.py         # Gemini AI with function calling & memory
+│   ├── audio_io.py      # Mic input, push-to-talk, TTS output
+│   ├── wake_word.py     # Offline Vosk wake-word ("Hey Caspian") listener
+│   ├── brain.py         # Local/Gemini AI with function calling & memory
+│   ├── local_brain.py   # Ollama client and local tool declarations
 │   ├── gemini_tools.py  # Gemini function declarations
 │   └── actions.py       # macOS system actions (12 built-in)
+├── scripts/
+│   ├── macos_launch_agent.py # Login agent installer
+│   └── build_macos_app.py    # Builds double-clickable Caspian.app
 ├── requirements.txt
 ├── requirements-piper.txt # Optional offline Piper TTS runtime
 ├── requirements-kokoro.txt # Optional Kokoro TTS runtime
@@ -121,7 +172,11 @@ Caspian_Assistant_Prototype/
 
 | Environment Variable | Description | Default |
 |---------------------|-------------|---------|
-| `GEMINI_API_KEY` | Your Google Gemini API key | *required* |
+| `CASPIAN_BRAIN_BACKEND` | Brain backend: `local` (Ollama), `gemini`, or `auto` (Ollama first, Gemini fallback) | `gemini` |
+| `CASPIAN_OLLAMA_MODEL` | Ollama model name used by the local backend | `qwen2.5:3b` |
+| `CASPIAN_OLLAMA_HOST` | Ollama server URL | `http://127.0.0.1:11434` |
+| `CASPIAN_OLLAMA_TIMEOUT_SECONDS` | Maximum wait for each local model request (1–300 seconds) | `90` |
+| `GEMINI_API_KEY` | Your Google Gemini API key (required only for the Gemini backend) | *unset* |
 | `CASPIAN_GEMINI_TIMEOUT_SECONDS` | Maximum wait for each Gemini request (1–120 seconds) | `30` |
 | `CASPIAN_TTS_ENGINE` | Speech output engine: `macos`, `piper`, or `kokoro` | `macos` |
 | `CASPIAN_ACCENT` | macOS voice accent: `american`, `british`, or `australian` (`aussie` is also accepted) | `american` (`Samantha`) |
@@ -133,6 +188,9 @@ Caspian_Assistant_Prototype/
 | `CASPIAN_MIC_ENERGY_THRESHOLD` | Optional fixed sensitivity threshold; blank enables automatic adjustment | *automatic* |
 | `CASPIAN_STT_LANGUAGE` | Google speech-recognition language/locale (for example `en-IN`, `en-US`, `en-GB`) | `en-IN` |
 | `CASPIAN_STT_TIMEOUT_SECONDS` | Maximum wait for each Google speech-recognition request (1–120 seconds) | `15` |
+| `CASPIAN_VOICE_MODE` | `ptt` (push-to-talk, mic opens only while the shortcut is held) or `wake` (always listening for the wake word) | `ptt` |
+| `CASPIAN_WAKE_WORD` | Wake word used in voice mode; close homophones are also accepted | `caspian` |
+| `CASPIAN_VOSK_MODEL` | Path to the Vosk wake-word model directory | `models/vosk-model-small-en-us-0.15` |
 
 The mic test prints the input device, recording stage, captured duration, signal level, transcription stage, and transcript so you can tell where it is waiting. Audio capture is limited to 10 seconds waiting for speech and 8 seconds of speech; Google transcription has a 15-second timeout by default. It asks you to say a full sentence, not only "Caspian." The default transcription locale is Indian English (`en-IN`); set `CASPIAN_STT_LANGUAGE` in `.env` to `en-US` or `en-GB` if that better matches your speech. If Caspian misses speech, choose a headset input listed by `--list-mics`, run `--test-mic`, and check the input level in **System Settings → Sound → Input**. Devices without input channels are omitted from the list.
 
@@ -178,7 +236,8 @@ On macOS, Kokoro uses eSpeak NG for phonemization. Caspian uses Homebrew's eSpea
 
 - macOS (uses native `say`, `osascript`, and `screencapture`)
 - Python 3.10+
-- A Gemini API key for general conversation (optional for common local commands)
+- Ollama with a tool-capable model for the local backend, **or** a Gemini API key for the cloud backend (general conversation; both are optional for common local commands)
+- The Vosk wake-word model in `models/` only if you enable always-listening wake-word mode (`CASPIAN_VOICE_MODE="wake"`)
 - A working microphone (for voice mode)
 - Microphone access enabled for your terminal/Python app in macOS Privacy & Security settings
 - The optional `brightness` command-line utility for display-brightness control
